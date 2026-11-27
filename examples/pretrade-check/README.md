@@ -120,25 +120,27 @@ The grade has two levels: every rule passes, or one does not. A run that fails i
 An accepted decision means the published block passed the published checks in BrainChain's sandbox. The client sends that block as one string of data, `DELIVERY = "<base64>"`, so no code runs before the checks. `verify` confirms both from the public record:
 
 ```sh
-npm run verify -- 1007 --mandate fixtures/mandate.json
+npm run verify -- 8 --mandate fixtures/mandate.json
 ```
 
-It takes a decision id, as the paid run prints it, the decision's page (`https://usebrainchain.com/decision?id=1007`), a grade id, or a decision record's URL on BrainChain's desk, and the mandate file. A decision id is read from its `Recorded` event on BrainChain's chain, through the public node `npx brainchain-verify` uses. `verify` then reads the grade and its record, which is free, and prints one line per step:
+It takes a decision id, as the paid run prints it, the decision's page (`https://usebrainchain.com/decision?id=8`), a grade id, or a decision record's URL on BrainChain's desk, and the mandate file. A decision id is read from its `Recorded` event on BrainChain's chain, through the public node `npx brainchain-verify` uses. `verify` then reads the grade and its record, which is free, and prints one line per step:
 
 ```text
-Decision 1007, grade 0x8549890944128f83646e02815d35d4eb7cf89eb6be9540fd96a0c21c961e0dfe: accepted at a pass probability of 98%, checks passed, from https://brain.usebrainchain.com/records/0xaeb1b45c40f14cecf15d3fec114cada277e69ff11d13033b032d6f112b79f905.json
-  ok    grade: its verdict links this record, as decision 1007
+Decision 8, grade 0xa648a30ed673d3fe69ad6b9a65600f8338f3db7a3d4c75c00f30d6262b3e79ca: accepted at a pass probability of 98%, checks passed, from https://brain.usebrainchain.com/records/0x7cf22e2e6c87454073e8a8cf14b5bc8117fcb1c4c8d5da21c2c3fec984fba692.json
+  ok    grade: its verdict links this record, as decision 8
   ok    record: its keccak256 is the hash it is published under
   ok    delivery: one line assigning DELIVERY a string of 7820 base64 characters, which runs no code
-  ok    checks: an earlier wording of the same rules, kept in src/templates, template SHA-256 40e7241dc56a4a1a0ec76a2b45df444f53af77c934f73f2d194264731625b0b8
+  ok    checks: this version's, template SHA-256 e6afc47cdd4647eb06946fd85bba6a984c606644291e8d342154a14db705db6d
   ok    mandate: the checks carry the mandate in mandate.json, SHA-256 d7bd8c1e1170914cbbc95731957383ed07151d018a90419757d99245bf79b66c
-  ok    rerun: passed here, printing exactly what BrainChain's run printed. Trade: sell 5 USDG for at least 0.003077845917344091 WETH (0x quoted 0.003093312479742805 WETH), paid to 0xd937e50ee21e66f7640f1a7887399e63055290fe, on chain 4663, quoted at block 119557541
+  ok    rerun: passed here, printing exactly what BrainChain's run printed. Trade: sell 2 USDG for at least 0.001182038273024896 WETH (0x quoted 0.001187978163844117 WETH), paid to 0xd937e50ee21e66f7640f1a7887399e63055290fe, on chain 4663, quoted at block 120061679
 
-Verdict: match. The published block is data and nothing else, the checks are an earlier wording of its rules with the mandate in mandate.json, and they pass here as they did on BrainChain.
-To confirm the record on chain: npx brainchain-verify mainnet 1007
+Verdict: match. The published block is data and nothing else, the checks are this version's with the mandate in mandate.json, and they pass here as they did on BrainChain.
+To confirm the record on chain: npx brainchain-verify mainnet 8
 ```
 
 The grade's verdict must link the record, and the record must hash to its name. The delivery must be the result's only Python block, matching `DELIVERY = "[A-Za-z0-9+/]*={0,2}"` exactly. The checks must be byte for byte a template this version knows with the mandate written in: its own, or an earlier wording of the same rules kept in [`src/templates`](src/templates). Only then does `verify` run them, in Pyodide on your machine, and compare what they print with the record. It never runs a block of any other form. [`brainchain-verify`](https://docs.usebrainchain.com/verifying-decisions) then shows the record is the one the chain recorded.
+
+Decision ids count from 1 in each contract set, and `verify` reads an id from the active set. Any accepted check on the active set verifies by its id, and the paid run prints the command for its own decision after the verdict; decision 8 is one. A decision on an earlier set is read by the record's URL, which its decision page links. Every decision in the tables below was made on set v3-5.
 
 Decisions 995 to 1002 were made with the earlier delivery, a Python dict. `verify` reports them as the earlier form and exits 2, since this version cannot vouch for a block that is not one string.
 
@@ -191,25 +193,25 @@ This version's delivery, one base64 string, through `npm run check` and a tamper
 
 | Case | Trade | Expected | Verdict | Jev | Second model | Verdict in | Record |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Command line | Sell 5 USDG for WETH at 50 bps slippage | Accepted | Accepted, 98% | 98% | 100% | 8.8 s | [1004](https://usebrainchain.com/decision?id=1004) |
-| Command line | The same trade again, with the run's rule lines and the approval printed | Accepted | Accepted, 98% | 98% | 100% | 40.1 s | [1007](https://usebrainchain.com/decision?id=1007) |
-| At the maximum | The same trade at 100 bps slippage, the mandate's maximum | Accepted | Accepted, 98% | 98% | 100% | 7.4 s | [1017](https://usebrainchain.com/decision?id=1017) |
-| Tampered | 1004's quote with one byte of its route changed and its body digest recomputed, sent without the client's own checks, which refuse it | Refused on signature | Refused on signature | 0% | 0% | 5.9 s | [1005](https://usebrainchain.com/decision?id=1005) |
+| Command line | Sell 5 USDG for WETH at 50 bps slippage | Accepted | Accepted, 98% | 98% | 100% | 8.8 s | [1004](https://usebrainchain.com/decision?id=1004&set=v3-5) |
+| Command line | The same trade again, with the run's rule lines and the approval printed | Accepted | Accepted, 98% | 98% | 100% | 40.1 s | [1007](https://usebrainchain.com/decision?id=1007&set=v3-5) |
+| At the maximum | The same trade at 100 bps slippage, the mandate's maximum | Accepted | Accepted, 98% | 98% | 100% | 7.4 s | [1017](https://usebrainchain.com/decision?id=1017&set=v3-5) |
+| Tampered | 1004's quote with one byte of its route changed and its body digest recomputed, sent without the client's own checks, which refuse it | Refused on signature | Refused on signature | 0% | 0% | 5.9 s | [1005](https://usebrainchain.com/decision?id=1005&set=v3-5) |
 
-Decision [1003](https://usebrainchain.com/decision?id=1003), the same trade as 1004, passed every rule and was refused at 55% by Jev under an earlier wording of the levels.
+Decision [1003](https://usebrainchain.com/decision?id=1003&set=v3-5), the same trade as 1004, passed every rule and was refused at 55% by Jev under an earlier wording of the levels.
 
 The earlier delivery, a Python dict, with twelve rules:
 
 | Case | Trade | Expected | Verdict | Jev | Second model | Verdict in | Record |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Probe | Sell 5 USDG for WETH, with a probe of the sandbox in front of the checks | Accepted | Accepted, 96% | 96% | 100% | 42.3 s | [995](https://usebrainchain.com/decision?id=995) |
-| Inside | Sell 5 USDG for WETH at 50 bps slippage | Accepted | Accepted, 90% | 90% | 100% | 6.6 s | [996](https://usebrainchain.com/decision?id=996) |
-| Native | Sell 0.001 ETH for USDG at 50 bps slippage | Accepted | Accepted, 89% | 89% | 100% | 6.5 s | [1000](https://usebrainchain.com/decision?id=1000) |
-| Command line | The inside trade again, through `npm run check` | Accepted | Accepted, 95% | 95% | 100% | 7.0 s | [1002](https://usebrainchain.com/decision?id=1002) |
-| Outside | Sell 5 USDG for BRAIN, which the mandate does not list | Refused on tokens | Refused on tokens | 0% | 0% | 14.6 s | [997](https://usebrainchain.com/decision?id=997) |
-| Minimum | Sell 5 USDG for WETH at 300 bps slippage, over the mandate's 100 | Refused on minimum out | Refused on minimum out | 0% | 2% | 21.1 s | [998](https://usebrainchain.com/decision?id=998) |
-| Size | Sell 30 USDG for WETH, over the mandate's 25 | Refused on size | Refused on size | 0% | 1% | 9.0 s | [1001](https://usebrainchain.com/decision?id=1001) |
-| Tampered | The inside quote with one byte of its route changed and its body digest recomputed | Refused on signature | Refused on signature | 0% | 1% | 25.4 s | [999](https://usebrainchain.com/decision?id=999) |
+| Probe | Sell 5 USDG for WETH, with a probe of the sandbox in front of the checks | Accepted | Accepted, 96% | 96% | 100% | 42.3 s | [995](https://usebrainchain.com/decision?id=995&set=v3-5) |
+| Inside | Sell 5 USDG for WETH at 50 bps slippage | Accepted | Accepted, 90% | 90% | 100% | 6.6 s | [996](https://usebrainchain.com/decision?id=996&set=v3-5) |
+| Native | Sell 0.001 ETH for USDG at 50 bps slippage | Accepted | Accepted, 89% | 89% | 100% | 6.5 s | [1000](https://usebrainchain.com/decision?id=1000&set=v3-5) |
+| Command line | The inside trade again, through `npm run check` | Accepted | Accepted, 95% | 95% | 100% | 7.0 s | [1002](https://usebrainchain.com/decision?id=1002&set=v3-5) |
+| Outside | Sell 5 USDG for BRAIN, which the mandate does not list | Refused on tokens | Refused on tokens | 0% | 0% | 14.6 s | [997](https://usebrainchain.com/decision?id=997&set=v3-5) |
+| Minimum | Sell 5 USDG for WETH at 300 bps slippage, over the mandate's 100 | Refused on minimum out | Refused on minimum out | 0% | 2% | 21.1 s | [998](https://usebrainchain.com/decision?id=998&set=v3-5) |
+| Size | Sell 30 USDG for WETH, over the mandate's 25 | Refused on size | Refused on size | 0% | 1% | 9.0 s | [1001](https://usebrainchain.com/decision?id=1001&set=v3-5) |
+| Tampered | The inside quote with one byte of its route changed and its body digest recomputed | Refused on signature | Refused on signature | 0% | 1% | 25.4 s | [999](https://usebrainchain.com/decision?id=999&set=v3-5) |
 
 *Jev* and *Second model* are each one's probability that the trade passes. *Verdict in* runs from the paid request to the verdict. These runs were measured when the lower of Jev's and the second model's probability decided a grade; the grading panel's probability decides today.
 
