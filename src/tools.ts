@@ -419,9 +419,10 @@ export interface GradeRequest {
 }
 
 export interface Desk {
-  post(task: TaskRequest): Promise<unknown>;
+  /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. */
+  post(task: TaskRequest, signal?: AbortSignal): Promise<unknown>;
   get(order: string): Promise<unknown>;
-  grade(request: GradeRequest): Promise<unknown>;
+  grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
   examInfo(): Promise<unknown>;
   sit(request: SittingRequest): Promise<unknown>;
@@ -784,6 +785,7 @@ export async function callTool(
   bonds?: Bonds,
   refused: ReadonlyMap<string, string> = new Map(),
   readers: Partial<Readers> = {},
+  signal?: AbortSignal,
 ): Promise<CallToolResult> {
   const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
@@ -799,11 +801,11 @@ export async function callTool(
       const amount = text("amount", input.amount);
       if (!/^\d{1,9}(\.\d{1,6})?$/.test(amount) || Number(amount) <= 0) throw new Error("amount is in USDG, above zero with at most 6 decimals, such as \"5\".");
       const [whole, fraction = ""] = amount.split(".");
-      return reply(await bonds.bond(BigInt(task), BigInt(whole! + fraction.padEnd(6, "0"))));
+      return reply(await bonds.bond(BigInt(task), BigInt(whole! + fraction.padEnd(6, "0")), signal));
     }
     if (name === POST_TASK_NAME) {
       refuseUnknownFields(input, POST_TASK_INPUT);
-      return reply(await desk.post(checkBrief(input)));
+      return reply(await desk.post(checkBrief(input), signal));
     }
     if (name === GET_TASK_NAME) {
       refuseUnknownFields(input, GET_TASK_TOOL.inputSchema);
@@ -811,7 +813,7 @@ export async function callTool(
       if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error("order must be the 0x-prefixed, 64-character hex id that brainchain_post_task returned.");
       return orderReply(await desk.get(order));
     }
-    if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input)));
+    if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {
       refuseUnknownFields(input, GET_GRADE_TOOL.inputSchema);
       const grade = text("grade", input.grade).toLowerCase();
@@ -951,7 +953,7 @@ export async function callTool(
       const listedThere = read.tokens.some((row) => row.token.toLowerCase() === token.toLowerCase());
       const onChain = listedThere ? undefined : await inTurn((reader) => tokenFacts(reader, token)).catch(() => undefined);
       const { call, ...request } = callRequest(read, token, args, onChain);
-      return reply(withLookup({ call, graded: await desk.grade(request) }, lookup));
+      return reply(withLookup({ call, graded: await desk.grade(request, signal) }, lookup));
     }
     if (name === CALLS_NAME) {
       refuseUnknownFields(input, CALLS_TOOL.inputSchema);

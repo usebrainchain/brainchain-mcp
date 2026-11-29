@@ -11,7 +11,7 @@ import { bondsClosed, type Bonds } from "./bonds.js";
 import { BuilderError } from "./builder.js";
 import { PREMIUMS_TOOL } from "./premiums.js";
 import { SightingsError } from "./sightings.js";
-import { BOND_STATUS_NAME, BOND_TASK_NAME, bondTools, callTool, GET_GRADE_TOOL, GET_TASK_NAME, GET_TASK_TOOL, gradeTool, POST_TASK_NAME, postTaskTool, type Desk } from "./tools.js";
+import { BOND_STATUS_NAME, BOND_TASK_NAME, bondTools, callTool, GET_GRADE_TOOL, GET_TASK_NAME, GET_TASK_TOOL, GRADE_NAME, gradeTool, POST_TASK_NAME, postTaskTool, type Desk } from "./tools.js";
 
 const desk: Desk = {
   post: async (task) => ({ order: "0x01", task }),
@@ -39,6 +39,17 @@ describe("bond tools", () => {
     expect(body(bonded)).toEqual({ bonded: { task: "12", amount: "2500000" } });
     expect(body(await callTool(desk, BOND_TASK_NAME, { task: "12", amount: "5" }, undefined, bonds))).toEqual({ bonded: { task: "12", amount: "5000000" } });
     expect(body(await callTool(desk, BOND_STATUS_NAME, { task: "12" }, undefined, bonds))).toEqual({ task: "12", bonds: [] });
+  });
+
+  it("hands the call's cancel signal to the bond, as to a post and a grade", async () => {
+    const given: (AbortSignal | undefined)[] = [];
+    const call = new AbortController();
+    const watching: Bonds = { ...bonds, bond: async (_task, _amount, signal) => (given.push(signal), {}) };
+    const paying = { ...desk, post: async (_task: unknown, signal?: AbortSignal) => (given.push(signal), {}), grade: async (_request: unknown, signal?: AbortSignal) => (given.push(signal), {}) };
+    await callTool(paying, BOND_TASK_NAME, { task: "12", amount: "5" }, undefined, watching, undefined, undefined, call.signal);
+    await callTool(paying, POST_TASK_NAME, { title: "T", brief: "B", levels: ["Good", "Bad"] }, undefined, watching, undefined, undefined, call.signal);
+    await callTool(paying, GRADE_NAME, { brief: "B", result: "R" }, undefined, watching, undefined, undefined, call.signal);
+    expect(given).toEqual([call.signal, call.signal, call.signal]);
   });
 
   it("refuses a bad task, a bad amount and unknown fields before anything is sent", async () => {
