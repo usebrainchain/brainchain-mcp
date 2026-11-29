@@ -175,6 +175,8 @@ describe("sitting the exam", () => {
       const seen: Paid[] = [];
       const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const req = new Request(input, init);
+        // BrainChain holds no sitting for a payment the desk refused.
+        if (req.url.startsWith(`${config.desk}/exams/`)) return json({ error: "No sitting with this id." }, 404);
         const header = req.headers.get("payment-signature");
         if (!header) return new Response("{}", { status: 402, headers: { "payment-required": required } });
         const sent = { header, body: await req.text(), id: orderIdOf(JSON.parse(Buffer.from(header, "base64").toString("utf8")) as { payload: unknown }) };
@@ -548,16 +550,125 @@ describe("sitting the exam", () => {
 
   it("gives the amount back when the desk turns out never to have taken the payment", async () => {
     let down = true;
-    const { fetchImpl } = fakeDesk(() => {
-      if (down) throw new TypeError("fetch failed");
-      return json({ error: "permit2_deadline_expired" }, 402);
-    });
+    const { fetchImpl } = fakeDesk(
+      () => {
+        if (down) throw new TypeError("fetch failed");
+        return json({ error: "permit2_deadline_expired" }, 402);
+      },
+      { read: () => json({ error: "No sitting with this id." }, 404) },
+    );
     const d = desk(fetchImpl);
     await d.sit(request);
     expect(d.spent()).toBe(5_000_000n);
     down = false;
     await expect(d.sit(request)).rejects.toThrow("The desk refused the payment: permit2_deadline_expired. Nothing was charged.");
     expect(d.spent()).toBe(0n);
+  });
+
+  /** A wallet with room for one sitting a run and a day, so a sitting counted short lets a second one through. */
+  async function roomForOne(fetchImpl: typeof fetch) {
+    const stateDir = await mkdtemp(join(tmpdir(), "brainchain-mcp-"));
+    const d = desk(fetchImpl, { budget: 9_000_000n, daily: 9_000_000n, stateDir });
+    const ledger = async () => (JSON.parse(await readFile(join(stateDir, `spend-testnet-${signer.address.toLowerCase()}.json`), "utf8")) as { units: string }).units;
+    return { d, ledger };
+  }
+
+  it("reads the sitting before believing a 402, and keeps the payment counted while BrainChain holds it", async () => {
+    // The desk answers 402 for a settlement it could not confirm, and keeps the sitting as paying meanwhile.
+    let state = "paying";
+    const { fetchImpl, seen } = fakeDesk(() => json({ error: "The payment could not be confirmed." }, 402), { read: (url) => json({ sitting: url.slice(url.lastIndexOf("/") + 1), state, payment: "unconfirmed" }) });
+    const { d, ledger } = await roomForOne(fetchImpl);
+    const first = (await d.sit(request)) as Record<string, unknown>;
+    expect(first).toMatchObject({ price: "5.00 test USDG", possiblyCharged: true, done: false });
+    expect(first.error).toMatch(/^The desk answered 402 \(The payment could not be confirmed\), and BrainChain holds the sitting as paying\. The payment may have gone through\./);
+    expect(d.spent()).toBe(5_000_000n);
+    expect(await ledger()).toBe(PRICE);
+    // Counted in full, the first payment leaves no room for a second sitting, from the budget or the daily limit.
+    await expect(d.sit({ ...request, agentId: "20425" })).rejects.toThrow(/already signed payments for 5 of its 9 test USDG budget.*Nothing was charged\.$/);
+    expect(seen).toHaveLength(1);
+    // Once BrainChain reads it as unpaid, the amount goes back.
+    state = "unpaid";
+    expect(await d.examStatus(seen[0]!.id, false)).toMatchObject({ state: "unpaid", done: true });
+    expect(d.spent()).toBe(0n);
+    expect(await ledger()).toBe("0");
+  });
+
+  it("keeps a 402 counted when the sitting cannot be read", async () => {
+    const { fetchImpl } = fakeDesk(() => json({ error: "permit2_deadline_expired" }, 402), { read: () => json({ error: "BrainChain is busy." }, 503) });
+    const d = desk(fetchImpl);
+    expect(await d.sit(request)).toMatchObject({ possiblyCharged: true, error: expect.stringMatching(/and the sitting could not be read\. The payment may have gone through\./) });
+    expect(d.spent()).toBe(5_000_000n);
+  });
+
+  it("waits out a 429 or 425 after the desk took the payment, honouring Retry-After, and never gives the amount back for it", async () => {
+    for (const status of [429, 425]) {
+      const at: number[] = [];
+      const { fetchImpl, seen } = fakeDesk((sent, earlier) => {
+        at.push(Date.now());
+        if (earlier === 0) return json({ message: "The sitting is paid for and its items are being drawn.", sitting: sent.id, state: "paid" }, 202);
+        if (earlier === 1) return new Response(JSON.stringify({ error: "Too many requests." }), { status, headers: { "retry-after": "1" } });
+        return opened(sent);
+      });
+      const { d, ledger } = await roomForOne(fetchImpl);
+      const reply = (await d.sit(request)) as Record<string, unknown>;
+      expect(reply.briefs).toEqual(briefs);
+      expect(new Set(seen.map((sent) => sent.header)).size).toBe(1);
+      expect(seen).toHaveLength(3);
+      expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(950);
+      expect(d.spent()).toBe(5_000_000n);
+      expect(await ledger()).toBe(PRICE);
+    }
+  });
+
+  it("keeps a sitting the desk took counted when it answers 429 until the call's time runs out, and says when to ask again", async () => {
+    const { fetchImpl, seen } = fakeDesk((sent, earlier) =>
+      earlier === 0 ? json({ message: "The sitting is paid for and its items are being drawn.", sitting: sent.id, state: "paid" }, 202) : new Response("{}", { status: 429, headers: { "retry-after": "120" } }),
+    );
+    const stateDir = await mkdtemp(join(tmpdir(), "brainchain-mcp-"));
+    const d = createDesk({ config: { ...config, budget: 9_000_000n, daily: 9_000_000n, stateDir }, signer, approveCommand: "approve", fetch: fetchImpl, postTimeoutMs: 80, askAgainMs: 5 });
+    const reply = (await d.sit(request)) as Record<string, unknown>;
+    expect(reply).toMatchObject({ sitting: seen[0]!.id, done: false, retryAfterSeconds: 120 });
+    expect(reply.next).toMatch(/Call brainchain_sit_exam again with the same agentId and class/);
+    expect(d.spent()).toBe(5_000_000n);
+    await expect(d.sit({ ...request, agentId: "20425" })).rejects.toThrow(/already signed payments for 5 of its 9 test USDG budget/);
+  });
+
+  it("gives nothing back for a refusal after the desk acknowledged the sitting, unless BrainChain reads it as unpaid", async () => {
+    for (const [status, error] of [
+      [402, "permit2_deadline_expired"],
+      [400, "The request could not be read."],
+      [403, "This payment is not accepted. Nothing was charged."],
+    ] as const) {
+      let state = "opening";
+      const { fetchImpl, seen } = fakeDesk(
+        (sent, earlier) => (earlier === 0 ? json({ message: "The sitting is paid for and its items are being drawn.", sitting: sent.id, state: "paid" }, 202) : json({ error }, status)),
+        { read: (url) => (state === "none" ? json({ error: "No sitting with this id." }, 404) : json({ sitting: url.slice(url.lastIndexOf("/") + 1), state })) },
+      );
+      const d = desk(fetchImpl);
+      expect(await d.sit(request)).toMatchObject({ possiblyCharged: true, error: expect.stringMatching(/BrainChain holds the sitting as opening\. The payment may have gone through\./) });
+      expect(d.spent()).toBe(5_000_000n);
+      // A sitting BrainChain has no record of is still not taken as uncharged once the desk answered for it.
+      state = "none";
+      expect(await d.sit(request)).toMatchObject({ possiblyCharged: true });
+      expect(d.spent()).toBe(5_000_000n);
+      state = "unpaid";
+      await expect(d.sit(request)).rejects.toThrow(/Nothing was charged/);
+      expect(d.spent()).toBe(0n);
+      expect(new Set(seen.map((sent) => sent.header)).size).toBe(1);
+    }
+  });
+
+  it("sends a sitting's payment, first and again, with redirects refused", async () => {
+    const redirects: RequestRedirect[] = [];
+    const { fetchImpl, seen } = fakeDesk((sent, earlier) => (earlier === 0 ? json({ message: "The items are being drawn.", sitting: sent.id, state: "paid" }, 202) : opened(sent)));
+    const d = desk((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init);
+      if (req.headers.has("payment-signature")) redirects.push(req.redirect);
+      return fetchImpl(req);
+    }) as typeof fetch);
+    await d.sit(request);
+    expect(seen).toHaveLength(2);
+    expect(redirects).toEqual(["error", "error"]);
   });
 
   it("stops showing a payment the desk says it takes no more, and signs a new one on the next call", async () => {

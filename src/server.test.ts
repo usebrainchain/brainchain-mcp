@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { InsufficientFundsError, WaitForTransactionReceiptTimeoutError } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { PREMIUMS_NAME } from "./premiums.js";
 import { READINESS_NAME } from "./readiness.js";
@@ -316,6 +316,40 @@ describe("the server", () => {
       expect((await client.callTool({ name: GET_TASK_NAME, arguments: { order } })).isError).toBe(false);
       expect((await client.callTool({ name: GET_GRADE_NAME, arguments: { grade: order } })).isError).toBe(false);
     }
+  });
+
+  it("signs nothing for a post the client cancels while the desk's terms are on their way", async () => {
+    const config = resolveConfig({ BRAINCHAIN_NETWORK: "testnet" });
+    const offer = { scheme: "exact", network: config.network, amount: "1000000", asset: config.asset, payTo: config.payTo, maxTimeoutSeconds: 300, extra: config.permit2 ? { assetTransferMethod: "permit2" } : { name: "USDC", version: "2" } };
+    const required = Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: `${config.desk}/x402/tasks` }, accepts: [offer] })).toString("base64");
+    let release = (): void => {};
+    const arrived = new Promise<void>((resolve) => (release = resolve));
+    let asked = 0;
+    const paid: string[] = [];
+    let settled = (): void => {};
+    const answered = new Promise<void>((resolve) => (settled = resolve));
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.headers.has("payment-signature")) {
+        paid.push(request.url);
+        return new Response("{}", { status: 202 });
+      }
+      asked += 1;
+      await arrived;
+      setTimeout(settled, 50);
+      return new Response("{}", { status: 402, headers: { "payment-required": required } });
+    }) as typeof fetch;
+    const client = await connect({ BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAYER_KEY: KEY, BRAINCHAIN_STATE_DIR: mkdtempSync(join(tmpdir(), "brainchain-state-")) }, { fetch: fetchImpl });
+    const call = new AbortController();
+    const pending = client.callTool({ name: POST_TASK_NAME, arguments: task }, undefined, { signal: call.signal });
+    await vi.waitFor(() => expect(asked).toBe(1));
+    call.abort();
+    await expect(pending).rejects.toThrow();
+    // The server hears of the cancel before the desk's terms arrive.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    release();
+    await answered;
+    expect(paid).toEqual([]);
   });
 
   it("reports at startup a state folder that cannot hold the daily limit's record, only when a daily limit is set", async () => {

@@ -434,7 +434,7 @@ function subscribeChanges(server: Server, watcher: URL | undefined, fetchImpl?: 
 /** A server's tools and how it answers a call, before any transport. */
 export interface Wired {
   tools: Tool[];
-  call: (name: string, args: unknown) => Promise<CallToolResult>;
+  call: (name: string, args: unknown, signal?: AbortSignal) => Promise<CallToolResult>;
   watcher: URL | undefined;
 }
 
@@ -513,7 +513,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
   ];
   // Only brainchain_grade takes free checks. brainchain_call records each call under the wallet that paid, so it needs this server's own.
   const gradeDesk = free ? { ...desk, grade: free } : desk;
-  const call = (name: string, args: unknown) => callTool(name === GRADE_NAME ? gradeDesk : desk, name, args, undefined, bonds, refused, readers);
+  const call = (name: string, args: unknown, signal?: AbortSignal) => callTool(name === GRADE_NAME ? gradeDesk : desk, name, args, undefined, bonds, refused, readers, signal);
   return { tools, call, watcher: watchProblem ? undefined : watcher };
 }
 
@@ -521,7 +521,7 @@ export function createServer(env: Record<string, string | undefined>, version: s
   const { tools, call, watcher } = wire(env, version, options);
   const server = new Server({ name: "brainchain", title: "BrainChain", version }, { capabilities: { tools: {}, resources: { subscribe: true } }, instructions: INSTRUCTIONS });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
-  server.setRequestHandler(CallToolRequestSchema, (request) => call(request.params.name, request.params.arguments));
+  server.setRequestHandler(CallToolRequestSchema, (request, extra) => call(request.params.name, request.params.arguments, extra.signal));
   subscribeChanges(server, watcher, options.fetch);
   return server;
 }

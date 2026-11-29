@@ -196,7 +196,8 @@ export function createBondChain(bonds: BondsConfig, account: PrivateKeyAccount, 
 }
 
 export interface Bonds {
-  bond(task: bigint, amount: bigint): Promise<unknown>;
+  /** `signal` is the MCP call's: once it aborts, no approval or bond is sent. */
+  bond(task: bigint, amount: bigint, signal?: AbortSignal): Promise<unknown>;
   status(task: bigint): Promise<unknown>;
 }
 
@@ -277,7 +278,11 @@ export function createBonds(options: BondsOptions): Bonds {
     return { state: "open", next: t?.status === TaskStatus.Paid ? "The task is paid; waiting for its Proof to be minted and recorded." : "Waiting for the task to be paid and its Proof recorded." };
   }
 
-  async function place(c: BondChain, task: bigint, amount: bigint) {
+  async function place(c: BondChain, task: bigint, amount: bigint, signal?: AbortSignal) {
+    const stop = (when: string) => {
+      if (signal?.aborted) throw new Error(`The call was cancelled ${when}. Nothing was bonded.`);
+    };
+    stop("before anything was sent");
     const t = await c.task(task);
     if (!t) throw new Error(`There is no task ${task} on BrainChain. Nothing was bonded.`);
     if (t.poster.toLowerCase() === c.account.toLowerCase()) throw new Error(`Task ${task} was posted by this wallet. A bond guarantees delivery to someone else; it earns no standing on a task the same wallet posted. Nothing was bonded.`);
@@ -307,7 +312,11 @@ export function createBonds(options: BondsOptions): Bonds {
       if (balance < amount) throw new Error(`${c.account} holds ${formatUnits(balance)} USDG on ${config.bonds!.chain}, under the ${formatUnits(amount)} USDG to bond. Nothing was bonded.`);
       if (eth < gas) throw new Error(`${c.account} holds ${formatEther(eth)} ETH on ${config.bonds!.chain}, under the ${formatEther(gas)} ETH the approval and the bond need. Nothing was bonded.`);
       const terms = bondTerms({ check: config.bonds!.check, proofIndex: config.bonds!.proofIndex!, usdg: config.bonds!.usdg }, { id: task, refundTo, paidThroughDesk: payer !== undefined, deadline: t.deadline }, { address: config.bonds!.brainchain.board, chainId: config.bonds!.brainchain.chainId });
-      if (approves) await c.approve(amount);
+      stop("before anything was sent");
+      if (approves) {
+        await c.approve(amount);
+        stop("after the approval and before the bond was sent");
+      }
       const made = await c.create(terms, amount);
       // A bond that was sent may still confirm, so it stays counted against the budget and the daily limit.
       if (!("deed" in made)) {
@@ -348,14 +357,14 @@ export function createBonds(options: BondsOptions): Bonds {
   let queue: Promise<unknown> = Promise.resolve();
 
   return {
-    async bond(task, amount) {
+    async bond(task, amount, signal) {
       const c = connected();
       // Checked before anything is read, so a wrong amount is named as such whatever the task.
       if (amount < MIN_BOND) throw new Error(`The bond must be at least ${formatUnits(MIN_BOND)} USDG: under that, Shipped's fee and the gas take too much of it. Nothing was bonded.`);
       if (amount > config.maxBond) throw new Error(`This server bonds at most ${formatUnits(config.maxBond)} USDG on one task. Raise BRAINCHAIN_MAX_BOND_UNITS and restart the server to allow more. Nothing was bonded.`);
       if (placing.has(task)) throw new Error(`This server is already placing a bond on task ${task}. Wait for that call's reply; this call bonded nothing.`);
       placing.add(task);
-      const turn = queue.then(() => place(c, task, amount));
+      const turn = queue.then(() => place(c, task, amount, signal));
       queue = turn.catch(() => undefined);
       try {
         return await turn;

@@ -9,6 +9,7 @@ import { createLimits, type Hold, type Limits } from "./limits.js";
 import type { Desk, GradeRequest, SittingRequest, TaskRequest } from "./tools.js";
 
 const BUDGET_REASON = "budget";
+const CANCELLED = "cancelled";
 const DAILY_REASON = "daily limit";
 /** A result longer than this is cut, with a link to the rest. */
 export const RESULT_LIMIT = 20_000;
@@ -72,6 +73,11 @@ export interface DeskOptions {
 }
 
 const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+/**
+ * Whether an authorization for these terms lapses within the cap. The desk's terms are decoded without a schema, and
+ * x402 adds the lifetime to the clock: a string "600" would pass a plain comparison and then be appended as digits.
+ */
+const lapsesInTime = (r: { maxTimeoutSeconds: unknown }) => Number.isSafeInteger(r.maxTimeoutSeconds) && (r.maxTimeoutSeconds as number) >= 1 && (r.maxTimeoutSeconds as number) <= MAX_TIMEOUT_SECONDS;
 export const firstLine = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n")[0] ?? "";
 /** Text from the desk or a library, ended as a sentence so what this server adds after it reads apart. */
 export const sentence = (text: string) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
@@ -197,20 +203,20 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       const kept = ours(offers);
       const amount = (kind === "exam" ? byAuthorization(kept) : kept[0])?.amount;
       if (amount) return { price: BigInt(amount) };
-      const elsewhere = offers.filter((offer) => offer.network === config.network && typeof offer.payTo === "string" && typeof offer.maxTimeoutSeconds === "number");
-      return elsewhere.length > 0 ? { refused: refusedTerms(elsewhere as { payTo: string; maxTimeoutSeconds: number }[]) } : {};
+      const elsewhere = offers.filter((offer) => offer.network === config.network && typeof offer.payTo === "string" && offer.maxTimeoutSeconds !== undefined);
+      return elsewhere.length > 0 ? { refused: refusedTerms(elsewhere as { payTo: string; maxTimeoutSeconds: unknown }[]) } : {};
     } catch {
       return {};
     }
   }
 
   /** What the desk asked that this server will not sign, named by the condition that failed. */
-  function refusedTerms(requirements: readonly { payTo: string; maxTimeoutSeconds: number }[]): string {
+  function refusedTerms(requirements: readonly { payTo: string; maxTimeoutSeconds: unknown }[]): string {
     const payee = requirements.some((r) => sameAddress(r.payTo, config.payTo));
-    const brief = requirements.some((r) => r.maxTimeoutSeconds <= MAX_TIMEOUT_SECONDS);
+    const short = requirements.some(lapsesInTime);
     const check = "Check BRAINCHAIN_NETWORK and BRAINCHAIN_PAY_ON, or set BRAINCHAIN_PAY_TO for a custom BRAINCHAIN_DESK_URL.";
-    if (!payee && brief) return `it named ${requirements[0]!.payTo} as the payee, and this server pays only ${config.payTo}. ${check}`;
-    if (payee && !brief) return `it asked for an authorization that lasts ${Math.min(...requirements.map((r) => r.maxTimeoutSeconds))} seconds, and this server signs none for longer than ${MAX_TIMEOUT_SECONDS}.`;
+    if (!payee && short) return `it named ${requirements[0]!.payTo} as the payee, and this server pays only ${config.payTo}. ${check}`;
+    if (payee && !short) return `it asked for an authorization that lasts ${requirements.map((r) => JSON.stringify(r.maxTimeoutSeconds)).join(" or ")} seconds, and this server signs only whole seconds from 1 to ${MAX_TIMEOUT_SECONDS}.`;
     return `the payee must be ${config.payTo} and the authorization may last at most ${MAX_TIMEOUT_SECONDS} seconds. ${check}`;
   }
 
@@ -316,19 +322,19 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /** An agent that retries a post it gave up waiting on gets the first order back instead of paying twice. */
-  function post(task: TaskRequest): Promise<unknown> {
+  function post(task: TaskRequest, signal?: AbortSignal): Promise<unknown> {
     const now = Date.now();
     for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
     const key = canonicalStringify({ network: config.network, title: task.title, brief: task.brief, levels: task.levels });
-    return once(key, now, () => pay("task", task), "task");
+    return once(key, now, () => pay("task", task, signal), "task");
   }
 
   /** As post, for a grade: an identical request within the window returns the first grade instead of paying again. */
-  function grade(request: GradeRequest): Promise<unknown> {
+  function grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown> {
     const now = Date.now();
     for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
     const key = canonicalStringify({ kind: "grade", network: config.network, ...request });
-    return once(key, now, () => pay("grade", request), "grade");
+    return once(key, now, () => pay("grade", request, signal), "grade");
   }
 
   function once(key: string, now: number, send: () => Promise<unknown>, kind: Kind): Promise<unknown> {
@@ -361,9 +367,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   /**
    * A fetch that pays what the desk asks, to this desk alone and at most `cap` a payment, and notes in `payment`
    * how far it got. Every request it sends ends when `signal` aborts. With `authorize`, an offer paid by transfer
-   * authorization is taken over one through Permit2, which needs an approval first.
+   * authorization is taken over one through Permit2, which needs an approval first. Once `cancel` aborts, nothing
+   * more is signed.
    */
-  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false): typeof fetch {
+  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false, cancel?: AbortSignal): typeof fetch {
     const client = x402Client.fromConfig({
       schemes: [{ network: config.network, client: new ExactEvmScheme(account()) }],
       ...(authorize ? { paymentRequirementsSelector: (_version: number, offers: PaymentRequirements[]) => byAuthorization(offers)! } : {}),
@@ -371,7 +378,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       policies: [
         (_version, requirements) => {
           const kept = requirements.filter(
-            (r) => r.network === config.network && sameAddress(r.asset, config.asset) && sameAddress(r.payTo, config.payTo) && r.maxTimeoutSeconds <= MAX_TIMEOUT_SECONDS,
+            (r) => r.network === config.network && sameAddress(r.asset, config.asset) && sameAddress(r.payTo, config.payTo) && lapsesInTime(r),
           );
           if (kept.length === 0) payment.refused = refusedTerms(requirements);
           return kept;
@@ -382,8 +389,13 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // signed, so parallel calls cannot overshoot either. The budget is counted before
     // the first await, so no other call can pass the check in between.
     client.onBeforePaymentCreation(async ({ selectedRequirements }) => {
+      if (cancel?.aborted) return { abort: true, reason: CANCELLED };
       const taken = await limits.take(BigInt(selectedRequirements.amount));
       if (typeof taken === "string") return { abort: true, reason: taken };
+      if (cancel?.aborted) {
+        await limits.give(taken).catch(() => undefined);
+        return { abort: true, reason: CANCELLED };
+      }
       payment.hold = taken;
       payment.permit2 = selectedRequirements.extra?.assetTransferMethod === "permit2";
     });
@@ -396,23 +408,30 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // The x402 client sends clones of the request, and a clone follows the request's signal
     // through weak references only, so once garbage is collected a deadline set on the request
     // never fires. Each request it sends carries the deadline itself, which the timer keeps alive.
+    // A redirect would carry the signed payment to wherever the desk's answer points.
     return wrapFetchWithPayment((input, init) => {
       const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
       const name = PAYMENT_HEADERS.find((header) => headers.has(header));
       if (name) payment.header = [name, headers.get(name)!];
-      return fetchImpl(input, { ...init, signal });
+      return fetchImpl(input, { ...init, redirect: "error", signal });
     }, client);
   }
 
   /** Short enough that a possiblyCharged reply reaches a client that gives up after 60 seconds. */
-  function timeLimit(): { signal: AbortSignal; clear: () => void } {
+  function timeLimit(): { signal: AbortSignal; clear: () => void; abort: (reason: unknown) => void } {
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), options.postTimeoutMs ?? 45_000);
-    return { signal: deadline.signal, clear: () => clearTimeout(timer) };
+    return { signal: deadline.signal, clear: () => clearTimeout(timer), abort: (reason) => deadline.abort(reason) };
   }
 
-  async function pay(kind: Posted, body: TaskRequest | GradeRequest): Promise<unknown> {
+  /**
+   * `cancel` is the caller's: once it aborts, nothing more is signed. A payment already signed is followed to its
+   * end, since stopping it then could leave it charged with no order to show for it.
+   */
+  async function pay(kind: Posted, body: TaskRequest | GradeRequest, cancel?: AbortSignal): Promise<unknown> {
     const url = route[kind];
+    const withdrawn = `The call was cancelled before any payment was signed, so nothing was ${kind === "task" ? "posted" : "graded"}. Nothing was charged.`;
+    if (cancel?.aborted) throw new Error(withdrawn);
     const payment: Payment = {};
     const price = () => `${formatUnits(payment.hold?.amount ?? 0n)} ${config.token}`;
     const receipt = (id: string) => {
@@ -421,9 +440,14 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     };
 
     const limit = timeLimit();
+    // A cancel before signing ends the wait for the desk's terms too.
+    const stop = () => {
+      if (!payment.signed && !payment.hold) limit.abort(cancel?.reason);
+    };
+    cancel?.addEventListener("abort", stop, { once: true });
     let response: Response;
     try {
-      response = await payingFetch(payment, config.maxPrice, limit.signal)(url, {
+      response = await payingFetch(payment, config.maxPrice, limit.signal, false, cancel)(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -431,8 +455,14 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     } catch (error) {
       limit.clear();
       if (payment.signed) return possiblyCharged(kind, receipt(orderIdOf(payment.signed)), `The desk did not confirm the ${kind === "task" ? "order" : "grade"} (${firstLine(error)}).`);
+      if (cancel?.aborted) {
+        await unreserve(payment);
+        throw new Error(withdrawn);
+      }
       const why = await explainUnsigned(kind, error, payment.refused);
       throw /Payment creation aborted: |rejected by spendControls/.test(firstLine(error)) ? new PaymentRefused(why) : new Error(why);
+    } finally {
+      cancel?.removeEventListener("abort", stop);
     }
     // A desk or proxy can send its headers and then stall, so the deadline holds until the body is read.
     const reply = (await until(limit.signal, jsonObject(response)).catch(() => undefined)) ?? {};
@@ -478,7 +508,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   const failure = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
   const ask = (sitting: Unopened, signal: AbortSignal): Promise<Response | Error> =>
-    fetchImpl(route.exam, { method: "POST", headers: { "content-type": "application/json", [sitting.header[0]]: sitting.header[1] }, body: sitting.body, signal }).catch(failure);
+    fetchImpl(route.exam, { method: "POST", headers: { "content-type": "application/json", [sitting.header[0]]: sitting.header[1] }, body: sitting.body, redirect: "error", signal }).catch(failure);
 
   /** True after `ms`, or false as soon as `signal` aborts. */
   const pause = (ms: number, signal: AbortSignal) => until(signal, new Promise<boolean>((resolve) => setTimeout(() => resolve(true), ms))).catch(() => false);
@@ -531,9 +561,28 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /**
-   * Reads what the desk answered a paid sitting with, and while it says the items are still to be drawn, asks
-   * again until `signal` aborts. A refusal that charged nothing gives the amount back and is thrown in the desk's
-   * own words; any other answer keeps the sitting, so the next call for the same agent and class asks for it again.
+   * Says why a sitting's payment that the desk refused may still be charged, or undefined when BrainChain reads its
+   * sitting as unpaid, or has none for a payment the desk never acknowledged. The desk keeps a settlement it could
+   * not confirm and answers 402 meanwhile, so a refusal alone does not show that nothing was taken.
+   */
+  async function sittingHeld(sitting: Unopened): Promise<string | undefined> {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${config.desk}/exams/${sitting.id}`, { signal: AbortSignal.timeout(10_000) });
+    } catch {
+      return "the sitting could not be read";
+    }
+    if (response.status === 404) return sitting.acknowledged ? "BrainChain has no sitting for it, though the desk answered for this payment before" : undefined;
+    const view = response.ok ? await jsonObject(response) : undefined;
+    if (typeof view?.state !== "string") return "the sitting could not be read";
+    return view.state === "unpaid" ? undefined : `BrainChain holds the sitting as ${view.state}`;
+  }
+
+  /**
+   * Reads what the desk answered a paid sitting with, and while it says the items are still to be drawn or asks to
+   * wait, asks again until `signal` aborts. A refusal that charged nothing gives the amount back and is thrown in the
+   * desk's own words; any other answer keeps the sitting, so the next call for the same agent and class asks for it
+   * again. Once the desk has acknowledged the sitting, only BrainChain reading it as unpaid gives the amount back.
    */
   async function follow(key: string, sitting: Unopened, first: Response | Error, signal: AbortSignal): Promise<unknown> {
     unopened.set(key, sitting);
@@ -560,17 +609,39 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
         return { ...reply, ...given, price: cancelled ? `${formatMoney(0n)} ${config.token}` : price, ...(cancelled ? { duplicate: true } : {}), ...sittingGuidance(reply) };
       }
       const said = typeof reply.error === "string" ? reply.error.trim() : "";
+      const reason = said ? ` (${said.replace(/[.!?]+$/, "")})` : "";
+      // "Not now", from the desk or from anything in front of it, says nothing of the payment, which may already be
+      // taken. The same payment goes again after the wait, and the desk does not charge it twice.
+      if (answer.status === 425 || answer.status === 429) {
+        const after = retryAfter(answer);
+        if (await pause(after === undefined ? (options.askAgainMs ?? 3_000) : after * 1000, signal)) continue;
+        const busy = waiting ?? { ...named(reply.sitting), price, possiblyCharged: true, done: false, error: `The desk answered ${answer.status}${reason}. The payment may have gone through. ${askAgain}` };
+        return { ...busy, retryAfterSeconds: after ?? 30 };
+      }
+      if (answer.status === 202 || named(reply.sitting).sitting === sitting.id) sitting.acknowledged = true;
+      const refused = async (why: () => string | Promise<string>): Promise<unknown> => {
+        const held = await sittingHeld(sitting);
+        if (held === undefined) return uncharged(await why());
+        return { ...named(reply.sitting), price, possiblyCharged: true, done: false, error: `The desk answered ${answer.status}${reason}, and ${held}. The payment may have gone through. ${askAgain}`, retryAfterSeconds: 60 };
+      };
       if (/Nothing was charged/.test(said)) {
         const earlier = namedSitting(answer.status, reply);
+        // The sitting named is the one this payment bought, so the payment is not the one turned away.
+        if (earlier === sitting.id) return agentsSitting(earlier, said);
+        if (sitting.acknowledged) return refused(() => said);
         if (earlier === undefined) return uncharged(said);
         // The agent already has a sitting, so this payment was turned away uncharged: that sitting is the one to read.
         unopened.delete(key);
         await unreserve(sitting);
         return agentsSitting(earlier, said);
       }
-      if (answer.status === 402 || answer.status === 412) return uncharged(await explainRefusal("exam", refusalCode(answer.status, reply), sitting.hold?.amount ?? 0n, sitting.permit2));
-      if (refusedBeforeSettling(answer.status)) return uncharged(said ? `${sentence(said)} Nothing was charged.` : `The desk answered ${answer.status}. Nothing was charged.`);
-      const reason = said ? ` (${said.replace(/[.!?]+$/, "")})` : "";
+      const declined = () => explainRefusal("exam", refusalCode(answer.status, reply), sitting.hold?.amount ?? 0n, sitting.permit2);
+      if (answer.status === 402 || (answer.status === 412 && sitting.acknowledged)) return refused(declined);
+      if (answer.status === 412) return uncharged(await declined());
+      if (refusedBeforeSettling(answer.status)) {
+        const why = said ? `${sentence(said)} Nothing was charged.` : `The desk answered ${answer.status}. Nothing was charged.`;
+        return sitting.acknowledged ? refused(() => why) : uncharged(why);
+      }
       // A 409 that names the sitting is the desk still taking the payment. One that names none means the desk will not
       // take this payment again, so it is dropped; whether its authorization was spent elsewhere is unknown, so it stays counted.
       if (answer.status === 409 && typeof reply.sitting !== "string") {
@@ -1015,6 +1086,8 @@ interface Unopened {
   header: [string, string];
   hold?: Hold;
   permit2?: boolean;
+  /** Whether the desk has answered for this payment's sitting, with a 202 or by naming it. */
+  acknowledged?: boolean;
 }
 
 const percent = (p: number) => `${Math.round(p * 100)}%`;

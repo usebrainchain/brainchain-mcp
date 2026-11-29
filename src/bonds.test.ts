@@ -190,6 +190,31 @@ describe("bond", () => {
     expect(limits.spent()).toBe(0n);
   });
 
+  it("sends no approval and no bond once the call is cancelled, and gives the amount back", async () => {
+    for (const when of ["before", "reads", "approve"] as const) {
+      const call = new AbortController();
+      const chain = fakeChain({ task: task() });
+      if (when === "reads") chain.gasPrice.mockImplementation(async () => (call.abort(), 20_000_000n));
+      if (when === "approve") chain.approve.mockImplementation(async () => (call.abort(), TX));
+      if (when === "before") call.abort();
+      const { bonds, limits } = setup(chain);
+      const said = when === "approve" ? "The call was cancelled after the approval and before the bond was sent. Nothing was bonded." : "The call was cancelled before anything was sent. Nothing was bonded.";
+      await expect(bonds.bond(12n, USDG(5), call.signal)).rejects.toThrow(said);
+      expect(chain.approve).toHaveBeenCalledTimes(when === "approve" ? 1 : 0);
+      expect(chain.create).not.toHaveBeenCalled();
+      expect(limits.spent()).toBe(0n);
+    }
+  });
+
+  it("follows a bond already sent to its end when the cancel comes after", async () => {
+    const call = new AbortController();
+    const chain = fakeChain({ task: task() });
+    chain.create.mockImplementation(async () => (call.abort(), { deed: 7n, tx: TX }));
+    const { bonds, limits } = setup(chain);
+    expect(await bonds.bond(12n, USDG(5), call.signal)).toMatchObject({ bond: "7", tx: TX });
+    expect(limits.spent()).toBe(USDG(5));
+  });
+
   it("skips the approval when the allowance covers the bond", async () => {
     const chain = fakeChain({ task: task(), allowance: USDG(10) });
     await setup(chain).bonds.bond(12n, USDG(5));
