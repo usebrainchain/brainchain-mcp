@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
+import { recoverMessageAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
 
 import { REPOST_AFTER_MINUTES, resolveConfig } from "./config.js";
 import { createLimits } from "./limits.js";
-import { BODY_LIMIT, canonicalStringify, createDesk, guidance, orderIdOf, paidOn } from "./payments.js";
+import { BODY_LIMIT, canonicalStringify, createDesk, guidance, orderIdOf, paidOn, READ_SECONDS, readMessage } from "./payments.js";
 import { callTool, checkBrief, POST_TASK_NAME, type Desk } from "./tools.js";
 
 // Anvil's second default account: a public test key that holds nothing anywhere.
@@ -734,6 +735,33 @@ describe("input checks", () => {
 });
 
 describe("reading an order", () => {
+  it("signs each read with the wallet that paid, for ten minutes, as the desk answers an order to that wallet alone", async () => {
+    const order = `0x${"ab".repeat(32)}`;
+    const asked: Request[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      asked.push(new Request(input, init));
+      return new Response(JSON.stringify({ order, state: "posted", task: { status: "hired" } }));
+    }) as typeof fetch;
+    const before = Math.floor(Date.now() / 1000);
+    expect(await desk(fetchImpl).get(order)).toMatchObject({ order, state: "posted" });
+    const [read] = asked;
+    expect(read!.url).toBe(`${endpoint}/${order}`);
+    const expires = Number(read!.headers.get("x-brainchain-expires"));
+    expect(expires - before).toBeGreaterThanOrEqual(READ_SECONDS);
+    expect(expires - before).toBeLessThanOrEqual(READ_SECONDS + 5);
+    const message = readMessage(config.brainchainId, order, expires);
+    expect(message).toBe(`BrainChain read v1\nchain ${config.brainchainId}\norder ${order}\nroute GET /x402/tasks/${order}\nexpires ${expires}`);
+    expect(await recoverMessageAddress({ message, signature: read!.headers.get("x-brainchain-signature") as `0x${string}` })).toBe(signer.address);
+  });
+
+  it("says an order is done once the desk has deleted its data, and that another wallet's order is not this server's to read", async () => {
+    const order = `0x${"ab".repeat(32)}`;
+    const gone = (async () => new Response(JSON.stringify({ order, state: "deleted", deletedAt: "2026-12-31T00:00:00.000Z", error: "The desk deleted this order's data on 2026-12-31T00:00:00.000Z." }), { status: 410 })) as typeof fetch;
+    expect(await desk(gone).get(order)).toMatchObject({ order, state: "deleted", deletedAt: "2026-12-31T00:00:00.000Z", done: true, next: expect.stringContaining("What is on chain stays") });
+    const other = (async () => new Response(JSON.stringify({ error: "The read must be signed by the wallet that paid for this order." }), { status: 403 })) as typeof fetch;
+    await expect(desk(other).get(order)).rejects.toThrow(`This order was paid by another wallet, and only the wallet that paid can read it. This server signs with ${signer.address}.`);
+  });
+
   it("stops at an order the desk does not know, unless this server paid for it in the last 15 minutes", async () => {
     const order = `0x${"ab".repeat(32)}`;
     // An id this server never posted is an error, and nothing can be said of what it was charged.

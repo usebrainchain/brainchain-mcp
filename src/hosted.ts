@@ -17,14 +17,14 @@ import { READINESS_NAME } from "./readiness.js";
 import { wire } from "./server.js";
 import { SIGHTINGS_NAME } from "./sightings.js";
 import { TIMELINE_NAME } from "./timeline.js";
-import { AGENT_RECORD_NAME, EXAM_INFO_NAME, GET_GRADE_NAME, GET_TASK_NAME, LICENCES_NAME, reply } from "./tools.js";
+import { AGENT_RECORD_NAME, EXAM_INFO_NAME, GET_GRADE_NAME, LICENCES_NAME, reply } from "./tools.js";
 
 /**
- * The tools that need no wallet and no file on the machine: public reads, reading a task or grade by its id, and watches.
- * Every tool that pays or signs is left out, and so are bond_status and exam_status, which read this wallet's own.
+ * The tools that need no wallet and no file on the machine: public reads, reading a grade by its id, and watches. Every
+ * tool that pays or signs is left out, and so are bond_status and exam_status, which read this wallet's own, and
+ * get_task, since the desk answers an order only to the wallet that paid for it.
  */
 export const HOSTED_TOOLS: ReadonlySet<string> = new Set([
-  GET_TASK_NAME,
   GET_GRADE_NAME,
   PREMIUMS_NAME,
   CUSTODY_NAME,
@@ -45,8 +45,8 @@ export const HOSTED_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 export const hostedInstructions = (version: string) =>
-  `This is the hosted BrainChain MCP: it reads public data on Robinhood Chain tokens and BrainChain's tasks, grades and agent records, and sets up watches, with no key. ` +
-  `Hiring a model and grading work pay from a wallet that the local package keeps on your operator's machine, set up with \`npx -y brainchain-mcp@${version} init\`. ` +
+  `This is the hosted BrainChain MCP: it reads public data on Robinhood Chain tokens and BrainChain's grades and agent records, and sets up watches, with no key. ` +
+  `Hiring a model, reading its order and grading work need a wallet that the local package keeps on your operator's machine, set up with \`npx -y brainchain-mcp@${version} init\`. ` +
   `For two free grades without a wallet, your operator runs \`npx -y brainchain-mcp@${version} login\` and adds the local server with the line it prints.`;
 
 /** Each upstream request a hosted tool makes ends after this long. */
