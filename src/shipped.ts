@@ -13,8 +13,6 @@ export const shippedAbi = parseAbi([
   `function create(${TERMS} t, uint256 deposit) returns (uint256 deedId)`,
   "function withdraw(address asset) returns (uint256)",
   "function owed(address account, address asset) view returns (uint256)",
-  "function deedCount() view returns (uint256)",
-  "function core(uint256 deedId) view returns (address creator, uint8 status, address asset, uint64 deadline)",
   `function getDeed(uint256 deedId) view returns ((address creator, uint8 status, uint8 ruling, uint16 remainderBps, uint16 feeBps, bool overturned, uint64 createdAt, uint64 ruledAt, uint64 appealedAt, uint64 settledAt, uint64 checkMetAt, uint64 windowEnd, address ruledBy, address appellant, uint256 balance, ${TERMS} terms))`,
   `event DeedCreated(uint256 indexed deedId, address indexed creator, address indexed project, ${TERMS} terms, uint256 deposit, uint16 feeBps)`,
 ]);

@@ -1,10 +1,12 @@
+import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import { loadSettings, type Settings } from "../src/config.ts";
-import { commandWorker } from "../src/worker.ts";
+import { commandWorker, workerEnv } from "../src/worker.ts";
 
 const KEY = "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 const ENV = { SELLER_KEY: KEY, SELLER_WORKER: "claude -p" };
@@ -59,7 +61,49 @@ describe("settings", () => {
   });
 });
 
+describe("a key file", () => {
+  async function keyFile(content: string, mode: number) {
+    const file = join(await mkdtemp(join(tmpdir(), "seller-key-")), "key");
+    await writeFile(file, content);
+    await chmod(file, mode);
+    return file;
+  }
+
+  it("holds the key out of the environment", async () => {
+    const settings = loadSettings({ SELLER_KEY_FILE: await keyFile(`${KEY}\n`, 0o600), SELLER_WORKER: "claude -p" }, false);
+    expect(settings).toMatchObject({ judge: { key: `0x${KEY}` } });
+  });
+
+  it.skipIf(process.platform === "win32")("is refused when another account can read it, without repeating the key", async () => {
+    const message = loadSettings({ SELLER_KEY_FILE: await keyFile(KEY, 0o644), SELLER_WORKER: "claude -p" }, false);
+    expect(message).toMatch(/^SELLER_KEY_FILE .+ can be read by other accounts\. Run chmod 600 on it\.$/);
+    expect(message).not.toContain(KEY);
+  });
+
+  it("is refused alongside SELLER_KEY, or when it holds no key", async () => {
+    expect(loadSettings({ ...ENV, SELLER_KEY_FILE: "/nowhere" }, false)).toBe("Set SELLER_KEY or SELLER_KEY_FILE, not both.");
+    expect(loadSettings({ SELLER_KEY_FILE: "/nowhere/key", SELLER_WORKER: "x" }, false)).toBe("SELLER_KEY_FILE /nowhere/key cannot be read (ENOENT).");
+    const notAKey = loadSettings({ SELLER_KEY_FILE: await keyFile("not a key", 0o600), SELLER_WORKER: "x" }, false);
+    expect(notAKey).toMatch(/^SELLER_KEY_FILE names a file that holds the private key/);
+  });
+});
+
 describe("a command worker", () => {
+  it("never hands the command the wallet key, under any name", async () => {
+    const env = { PATH: process.env.PATH, SELLER_KEY: `0x${KEY}`, seller_key_file: "/keys/seller", WALLET: KEY.toUpperCase(), HOME: "/home/seller" };
+    expect(workerEnv(env, `0x${KEY}`)).toEqual({ PATH: process.env.PATH, HOME: "/home/seller" });
+    const saved = process.env.SELLER_KEY;
+    process.env.SELLER_KEY = `0x${KEY}`;
+    try {
+      const printed = await commandWorker(`"${process.execPath}" -e "process.stdout.write(JSON.stringify(process.env))"`, { key: `0x${KEY}` })("job");
+      expect(printed.toLowerCase()).not.toContain(KEY);
+      expect(JSON.parse(printed)).not.toHaveProperty("SELLER_KEY");
+    } finally {
+      if (saved === undefined) delete process.env.SELLER_KEY;
+      else process.env.SELLER_KEY = saved;
+    }
+  });
+
   it("hands the job to the command on stdin and returns what it prints", async () => {
     expect(await commandWorker("tr a-z A-Z")("def f(): pass")).toBe("DEF F(): PASS");
   });

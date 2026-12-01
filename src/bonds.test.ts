@@ -4,7 +4,23 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { decodeAbiParameters, decodeFunctionData, decodeFunctionResult, encodeFunctionData, keccak256, numberToHex, parseTransaction, type Address, type Hex } from "viem";
+import {
+  decodeAbiParameters,
+  decodeFunctionData,
+  decodeFunctionResult,
+  encodeAbiParameters,
+  encodeEventTopics,
+  encodeFunctionData,
+  encodeFunctionResult,
+  getAbiItem,
+  keccak256,
+  multicall3Abi,
+  numberToHex,
+  pad,
+  parseTransaction,
+  type Address,
+  type Hex,
+} from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
 
@@ -633,6 +649,61 @@ describe("the chain behind a bond", () => {
       await expect(chain.ethBalance()).rejects.toThrow(/^Robinhood Chain could not be read just now: HTTP 429\.$/);
       await expect(chain.task(12n)).rejects.toThrow(/^BrainChain could not be read just now: HTTP 429\.$/);
     });
+  });
+
+  it("finds every bond the wallet made, however many deeds came after it", async () => {
+    const mineTerms = bondTerms({ check: live.check, proofIndex: live.proofIndex!, usdg: live.usdg }, { id: 12n, refundTo: POSTER, paidThroughDesk: false, deadline: NOW }, { address: live.brainchain.board, chainId: live.brainchain.chainId });
+    const start = BigInt(live.registryBlock);
+    const newest = start + 25_000_000n;
+    // Deed 3 in the registry's first stretch, and 9001 after thousands of other wallets' deeds.
+    const made = new Map([
+      [3n, start + 10n],
+      [9001n, newest - 5n],
+    ]);
+    const event = getAbiItem({ abi: shippedAbi, name: "DeedCreated" });
+    const searched: { address: string; topics: (Hex | null)[]; fromBlock: Hex; toBlock: Hex }[] = [];
+    const eth_getLogs = ([filter]: unknown[]) => {
+      const f = filter as (typeof searched)[number];
+      searched.push(f);
+      return [...made]
+        .filter(([, block]) => block >= BigInt(f.fromBlock) && block <= BigInt(f.toBlock) && f.topics[2] === pad(account.address.toLowerCase() as Hex))
+        .map(([deed, block]) => ({
+          address: live.registry.toLowerCase(),
+          topics: encodeEventTopics({ abi: shippedAbi, eventName: "DeedCreated", args: { deedId: deed, creator: account.address, project: mineTerms.project } }),
+          data: encodeAbiParameters(event.inputs.filter((input) => !("indexed" in input)), [mineTerms, USDG(5), 100]),
+          blockNumber: numberToHex(block),
+          blockHash: `0x${"aa".repeat(32)}`,
+          transactionHash: TX,
+          transactionIndex: "0x0",
+          logIndex: "0x0",
+          removed: false,
+        }));
+    };
+    const deed = (id: bigint) => ({ creator: account.address, status: id === 3n ? DeedStatus.Settled : DeedStatus.Open, ruling: 0, remainderBps: 0, feeBps: 100, overturned: false, createdAt: 0n, ruledAt: 0n, appealedAt: 0n, settledAt: 0n, checkMetAt: 0n, windowEnd: 0n, ruledBy: POSTER, appellant: POSTER, balance: USDG(5), terms: mineTerms });
+    const eth_call = ([call]: unknown[]) => {
+      const { args } = decodeFunctionData({ abi: multicall3Abi, data: (call as { data: Hex }).data });
+      const calls = args[0] as readonly { callData: Hex }[];
+      const results = calls.map(({ callData }) => {
+        const [id] = decodeFunctionData({ abi: shippedAbi, data: callData }).args as [bigint];
+        return { success: true, returnData: encodeFunctionResult({ abi: shippedAbi, functionName: "getDeed", result: deed(id) }) };
+      });
+      return encodeFunctionResult({ abi: multicall3Abi, functionName: "aggregate3", result: results });
+    };
+    await against({ eth_blockNumber: () => numberToHex(newest), eth_getLogs, eth_call }, async (chain) => {
+      expect((await chain.bondsOn(12n)).map((b) => [b.deed, b.status])).toEqual([
+        [9001n, DeedStatus.Open],
+        [3n, DeedStatus.Settled],
+      ]);
+      expect(await chain.bondsOn(13n)).toEqual([]);
+    });
+    // Three stretches from the registry's first block on the first answer; after that only the one still being written.
+    expect(searched.map((f) => [BigInt(f.fromBlock) - start, BigInt(f.toBlock) - start])).toEqual([
+      [0n, 9_999_999n],
+      [10_000_000n, 19_999_999n],
+      [20_000_000n, 25_000_000n],
+      [20_000_000n, 25_000_000n],
+    ]);
+    expect(new Set(searched.map((f) => f.address.toLowerCase()))).toEqual(new Set([live.registry.toLowerCase()]));
   });
 
   it("reads what the registry owes the wallet", async () => {

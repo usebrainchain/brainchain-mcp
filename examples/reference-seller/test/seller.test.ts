@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -276,6 +276,38 @@ describe.each(["express", "hono"] as const)("a seller on %s", (framework) => {
       reason: "BrainChain refused the payment: The payer's balance is below the price. Nothing was charged.",
     });
     expect(await spent()).toBe("0");
+  });
+
+  it("keeps the day's count for a payment BrainChain answered 402 while it holds the grade, and reads the verdict", async () => {
+    const brainchain = mockBrainChain({ origin: ORIGIN, ...LANE, price: 250_000n });
+    let unconfirmed = 1;
+    // BrainChain takes the payment but cannot confirm the settlement in time, and answers 402 while it keeps the grade.
+    const pending: typeof fetch = async (input, init) => {
+      const answer = await brainchain.fetch(input, init);
+      if (!new Request(input, init).headers.has("payment-signature") || unconfirmed-- <= 0) return answer;
+      return Response.json({ error: "settlement_pending" }, { status: 402 });
+    };
+    const { placeAndSettle, spent } = await setup(framework, { brainchain, fetch: pending, judge: { dailyUnits: 250_000n } });
+    expect(await placeAndSettle()).toMatchObject({ state: "accepted", judged: [{ accepted: true }] });
+    expect(await spent()).toBe("250000");
+    expect(await placeAndSettle()).toMatchObject({ state: "failed", reason: expect.stringMatching(/would pass the daily cap/) });
+    expect(brainchain.signed).toBe(1);
+  });
+
+  it("sends no grade request that holds the seller's key, and never repeats the key", async () => {
+    const { brainchain, placeAndSettle, spent } = await setup(framework, { work: async () => `def add(a, b):\n    # ${KEY.slice(2).toUpperCase()}\n    return a + b` });
+    const view = await placeAndSettle();
+    expect(view).toMatchObject({ state: "failed", reason: "The grade request holds the seller's wallet key, so it was not sent. Nothing was paid." });
+    expect(JSON.stringify(view).toLowerCase()).not.toContain(KEY.slice(2));
+    expect(brainchain.signed).toBe(0);
+    expect(await spent()).toBe("0");
+  });
+
+  it.skipIf(process.platform === "win32")("keeps orders and their signed payments readable by this account only", async () => {
+    const { dir, placeAndSettle } = await setup(framework);
+    const { order } = await placeAndSettle();
+    expect((await stat(join(dir, "orders", `${order}.json`))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(dir, "spend.json"))).mode & 0o777).toBe(0o600);
   });
 
   it("pays at the partner route at the partner's price", async () => {

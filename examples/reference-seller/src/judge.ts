@@ -157,6 +157,10 @@ export function createJudge(config: JudgeConfig, options: { fetch?: typeof fetch
       return undefined;
     }
     const body = JSON.stringify(request);
+    // A grade request is published with its decision, and an accepted delivery goes back to the buyer.
+    if (config.key && body.toLowerCase().includes(config.key.slice(2).toLowerCase())) {
+      throw new Error("The grade request holds the seller's wallet key, so it was not sent. Nothing was paid.");
+    }
     const offer = await fetchImpl(url, { method: "POST", headers: JSON_HEADERS, body, signal: AbortSignal.timeout(30_000) });
     if (offer.status !== 402) {
       const { error } = await json(offer);
@@ -207,13 +211,30 @@ export function createJudge(config: JudgeConfig, options: { fetch?: typeof fetch
       await paid(taken);
       return response.ok && reply.state === "graded" ? verdictOf(reply) : read(taken);
     }
-    // 400 is a request BrainChain refused before settling, 402 a refused payment, 403 a wallet that is not the partner's.
-    if (response.status === 400 || response.status === 402 || response.status === 403) {
+    // 400 is a request BrainChain refused before settling, 403 a wallet that is not the partner's. A 402 is a refused
+    // payment unless BrainChain holds the grade: it answers 402 too for a settlement it could not confirm yet.
+    if (response.status === 400 || response.status === 403 || (response.status === 402 && !(await holds(signed)))) {
       await spend.give(units);
       throw new Error(`BrainChain refused the payment: ${reason} Nothing was charged.`);
     }
+    if (response.status === 402) {
+      const taken = { grade: signed.grade, status: `${config.url}/x402/grades/${signed.grade}`, units: signed.units };
+      await paid(taken);
+      return read(taken);
+    }
     if (response.status >= 500) throw new Unanswered(`BrainChain answered ${response.status} to the paid request: ${reason}`);
     throw new Error(`BrainChain answered ${response.status} to the paid request: ${reason} The payment may have gone through.`);
+  }
+
+  /** Whether BrainChain holds the grade a payment pays for and has not given it up. */
+  async function holds(signed: Signed): Promise<boolean> {
+    const response = await fetchImpl(`${config.url}/x402/grades/${signed.grade}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(30_000) }).catch(
+      (error: Error) => error,
+    );
+    if (!(response instanceof Response) || (!response.ok && response.status !== 404)) {
+      throw new Unanswered(`BrainChain refused the paid request and could not say whether it holds grade ${signed.grade}.`);
+    }
+    return response.ok && (await json(response)).state !== "failed";
   }
 
   async function lapsed(signed: Signed): Promise<boolean> {
