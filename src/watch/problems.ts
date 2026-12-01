@@ -62,7 +62,7 @@ export interface RecordAnswer {
 interface Listed {
   slug: string;
   kind: "record" | "lean";
-  /** Left to Solve's id for a Lean problem. */
+  /** Left to Solve's id for a Lean problem there; none for one on another board. */
   id?: string;
   /** The line a record problem's brief opens with, which a grade's recorded brief holds. */
   line?: string;
@@ -151,6 +151,8 @@ export function boardProblems(body: unknown): Listed[] {
     const claimedAt = iso(claim?.at);
     const claimed = { claimed: claim !== undefined, ...(claimedAt ? { claimedAt } : {}) };
     if (p.kind === "lean") {
+      // A unit of the P = NP fleet is counted from BrainChain's own solvers alone: Left to Solve is never asked about it.
+      if (isRecord(p.source) && p.source.kind === "pequalnp") return [{ slug: p.problem, kind: "lean", ...claimed }];
       const id = isRecord(p.source) && typeof p.source.id === "string" && SOURCE_ID.test(p.source.id) ? p.source.id : undefined;
       return id ? [{ slug: p.problem, kind: "lean", id, ...claimed }] : [];
     }
@@ -295,7 +297,7 @@ export function createProblemsLive({ dir, problemsUrl, beatKey, fetch: fetchImpl
     const events: LiveEvent[] = [];
     const stamp = new Date(at).toISOString();
     for (const p of listed()) {
-      const cur = { ...(p.kind === "lean" && counts ? { lts: counts.get(p.id!) ?? 0 } : {}), ours: mine.get(p.slug) ?? 0 };
+      const cur = { ...(p.id !== undefined && counts ? { lts: counts.get(p.id) ?? 0 } : {}), ours: mine.get(p.slug) ?? 0 };
       const prev = shown.get(p.slug);
       shown.set(p.slug, cur);
       if (!prev) continue;
@@ -420,7 +422,7 @@ export function createProblemsLive({ dir, problemsUrl, beatKey, fetch: fetchImpl
     try {
       const at = now();
       if (at - boardAt >= t.boardMs && at - boardTried >= t.firstBackoffMs) await readBoard();
-      const lean = listed().filter((p) => p.kind === "lean");
+      const lean = listed().filter((p) => p.kind === "lean" && p.id !== undefined);
       // One request to Left to Solve at a time, 20 seconds apart at least: the list when it is due, else one problem's steps.
       if (lean.length && now() >= waitUntil && now() - askedAt >= t.detailMs) {
         try {
@@ -452,7 +454,7 @@ export function createProblemsLive({ dir, problemsUrl, beatKey, fetch: fetchImpl
     let busy = 0;
     for (const p of listed()) {
       const k = kept.problems[p.slug] ?? {};
-      const n = (p.kind === "lean" && counts ? counts.get(p.id!) ?? 0 : 0) + (mine.get(p.slug) ?? 0);
+      const n = (p.id !== undefined && counts ? counts.get(p.id) ?? 0 : 0) + (mine.get(p.slug) ?? 0);
       const steps = p.kind === "lean" && k.steps ? { total: k.steps.total, proved: k.steps.proved } : null;
       problems[p.slug] = { kind: p.kind, now: n, steps, solved: k.solved === true, last: k.last ?? null };
       total += steps?.total ?? 0;
@@ -461,7 +463,7 @@ export function createProblemsLive({ dir, problemsUrl, beatKey, fetch: fetchImpl
       working += n;
       busy += n > 0 ? 1 : 0;
     }
-    const lean = listed().some((p) => p.kind === "lean");
+    const lean = listed().some((p) => p.kind === "lean" && p.id !== undefined);
     return {
       readAt: new Date(at).toISOString(),
       board: { listed: listed().length, open: listed().length - solved, solved, steps: { total, proved } },

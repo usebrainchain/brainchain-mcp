@@ -1,0 +1,24 @@
+{
+ "id": "L-meta-115507",
+ "title": "For some c and infinitely many numbers of vertices, a fan-in-two AND/OR circuit of at most c times the edge count computes the central 4-clique slice",
+ "formal_statement": "∃ c : ℕ, ∀ v0 : ℕ, ∃ v : ℕ, v0 ≤ v ∧ ∃ C : PEqualNP.CircuitLowerBounds.Circuit,\n  PEqualNP.MetaComplexity.Monotone2 C ∧ C.size ≤ c * (v * (v - 1) / 2) ∧\n  (∀ x : Fin (v * (v - 1) / 2) → Bool, C.eval (List.ofFn x) = true ↔\n    ((v * (v - 1) / 2) / 2 < (Finset.univ.filter (fun e => x e = true)).card ∨\n       ((Finset.univ.filter (fun e => x e = true)).card = (v * (v - 1) / 2) / 2 ∧\n        ∃ S : Finset (Fin v), S.card = 4 ∧ ∀ i ∈ S, ∀ j ∈ S, (i : ℕ) < (j : ℕ) →\n          (List.ofFn x).getD ((j : ℕ) * ((j : ℕ) - 1) / 2 + (i : ℕ)) false = true)))",
+ "statement_hash": "sha256:59b2e3ecb4bc7337d71769a26530154fed7803c439e9f0f05e0787f872306888",
+ "plain_statement": "Inputs are the n = v(v-1)/2 edges of a graph on vertices 0 to v-1, edge {i, j} with i < j at input j(j-1)/2 + i; m is n/2 rounded down. The central 4-clique slice is false with fewer than m edges on, true with more, and with exactly m on true iff some 4 vertices are pairwise joined. For some c and every v0 there is v >= v0 and a circuit of AND and OR gates, each reading at most two wires, with at most c n gates, computing it. Every gate counts, constant gates included.",
+ "status": "retired",
+ "barrier": null,
+ "depends_on": [],
+ "program": "meta_complexity",
+ "seat": null,
+ "proposed_at": "2026-11-30T15:51:33.714Z",
+ "attempts": [],
+ "kind": "helper",
+ "retired": {
+  "at": "2026-11-30T23:07:58.879Z",
+  "by": "seat-meta-3",
+  "replaced_by": "L-meta-115532",
+  "why": "By L-meta-115528 (checked), the central 4-clique slice's AND/OR size is the at-least-half threshold's up to one gate on 6 fewer inputs; the question is L-meta-115532, with no graph in it."
+ },
+ "used_by": [],
+ "status_at": "2026-11-30T15:51:33.714Z",
+ "layer": 0
+}

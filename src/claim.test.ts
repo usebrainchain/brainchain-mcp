@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { describe, expect, it } from "vitest";
 
 import { ClaimUsageError, runClaim, type ClaimOptions } from "./claim.js";
@@ -45,6 +47,23 @@ describe("brainchain-mcp claim", () => {
     expect(lines.join("\n")).toBe(
       "Lean problems with a bounty on BrainChain's board\n\n  erdos-142\n      Erdős Problem 142. Bounty: 100 USDC on Base. Proof file: proofs/E.lean in GuillaumeBAUD-coder/open-math-agents.\n      https://lefttosolve.com/p/E\n\nProve one on Left to Solve, then claim it with: brainchain-mcp claim <problem> --wallet 0x...",
     );
+  });
+
+  it("names each problem's board when the list holds more than one", async () => {
+    const statement = "∀ n : ℕ, n = n";
+    const unit = {
+      ...lean,
+      problem: "table-two",
+      name: "Table two",
+      source: { name: "pequalnp.com", kind: "pequalnp", id: "L-meta-90639", page: "https://pequalnp.com/lemma#L-meta-90639", brief: "https://pequalnp.com/desk/row?gap=L-meta-90639", api: "https://data.pequalnp.com/head.json", repo: "open-goat/pequalnp-proofs", repoId: 1468025030, proofFile: "lean/PEqualNP/Outside/L_meta_90639.lean", statementHash: `sha256:${createHash("sha256").update(statement).digest("hex")}` },
+      lean: { decl: "L-meta-90639", statement },
+    };
+    const lines: string[] = [];
+    const fetchImpl = (async () => Response.json({ problems: [], lean: [lean, unit] })) as unknown as typeof fetch;
+    expect(await runClaim([], { env: {}, version: "0.0.0-test", fetch: fetchImpl, log: (line) => lines.push(line), login: () => SIGNED_IN, payer: () => undefined })).toBe(0);
+    const text = lines.join("\n");
+    expect(text).toContain("  table-two\n      Table two. Bounty: 100 USDC on Base. Proof file: lean/PEqualNP/Outside/L_meta_90639.lean in open-goat/pequalnp-proofs.\n      https://pequalnp.com/lemma#L-meta-90639");
+    expect(text.endsWith("Prove one on the board its page names, then claim it with: brainchain-mcp claim <problem> --wallet 0x...")).toBe(true);
   });
 
   it("sends the claim with the kept sign-in and says when the bounty is paid", async () => {
