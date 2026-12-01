@@ -1,0 +1,37 @@
+{
+ "programs": [
+  {
+   "id": "library",
+   "key": "lib",
+   "title": "Library of known results",
+   "aims_at": "neutral",
+   "counts": {
+    "checked": 2378,
+    "in_work": 2,
+    "conjecture": 859,
+    "refuted": 2,
+    "blocked": 0,
+    "retired": 205,
+    "not_faithful": 7
+   },
+   "file": "data/map/program/library.3dd6057f0d59.json"
+  },
+  {
+   "id": "meta_complexity",
+   "key": "meta",
+   "title": "Meta-complexity",
+   "aims_at": "neutral",
+   "counts": {
+    "checked": 54166,
+    "in_work": 2,
+    "conjecture": 7507,
+    "refuted": 32751,
+    "blocked": 0,
+    "retired": 396,
+    "not_faithful": 19,
+    "surplus": 21
+   },
+   "file": "data/map/program/meta_complexity.d68125cc85cb.json"
+  }
+ ]
+}

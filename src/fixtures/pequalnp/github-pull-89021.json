@@ -1,0 +1,28 @@
+{
+ "number": 89021,
+ "title": "L-meta-90639",
+ "html_url": "https://github.com/open-goat/pequalnp-proofs/pull/89021",
+ "state": "closed",
+ "merged": true,
+ "merged_at": "2026-12-01T00:23:46Z",
+ "created_at": "2026-11-30T00:36:24Z",
+ "user": {
+  "login": "Cryptokraken974",
+  "id": 123509110,
+  "type": "User"
+ },
+ "head": {
+  "sha": "9455c5d2771149d775271a17cfb8973246d5c6fc",
+  "ref": "L-meta-90639"
+ },
+ "base": {
+  "ref": "main",
+  "repo": {
+   "id": 1468025030,
+   "full_name": "open-goat/pequalnp-proofs"
+  }
+ },
+ "merged_by": {
+  "login": "pequalnp-lander-3[bot]"
+ }
+}

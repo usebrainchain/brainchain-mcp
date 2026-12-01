@@ -51,9 +51,9 @@ Usage:
                                  the problem's checker and the decision is recorded. Without arguments it lists the
                                  problems. See brainchain-mcp solve --help.
   brainchain-mcp claim [<problem> --wallet 0x...]
-                                 Claim BrainChain's bounty for a Lean proof merged on Left to Solve, signed in with login
-                                 as the account that sent it. Without arguments it lists the Lean problems with a
-                                 bounty. See brainchain-mcp claim --help.
+                                 Claim BrainChain's bounty for a Lean proof merged on the outside board the problem
+                                 names, signed in with login as the account that sent it. Without arguments it lists the
+                                 Lean problems with a bounty. See brainchain-mcp claim --help.
   brainchain-mcp dataset --out <dir>
                                  Build the dataset brainchain_trace_outcomes reads: every token's dated public steps,
                                  the venues that listed it and the base rates. See brainchain-mcp dataset --help.

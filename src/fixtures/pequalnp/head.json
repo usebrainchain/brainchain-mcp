@@ -1,0 +1,29 @@
+{
+ "layout": "pnp-export/2",
+ "generated_at": "2026-12-01T00:24:09.665Z",
+ "written_at": "2026-12-01T00:25:38.328Z",
+ "files": {
+  "map": "data/map/overview.0ae31e699c4e.json",
+  "feed": "data/feed/page-003831.dc952b4eb05e.json",
+  "feeds": "data/feed/heads.02aa4e5a1468.json",
+  "calendar": "data/calendar/index.68273eeafc35.json",
+  "seats": "data/seats.012220b54b5f.json",
+  "sponsors": "data/sponsors.57f694d692c9.json",
+  "search": "data/search/index.6d68af645e6d.json",
+  "graveyard": "data/graveyard.eea6ae229084.json",
+  "plan": "data/plan.9b8d2e10e440.json",
+  "plan_v2": "data/plan_v2.95b8a1e85377.json",
+  "news": "data/news/index.fe954d4cfcaf.json",
+  "contributors": "data/contributors.ca6d22b8195e.json",
+  "contributors_board": "data/contributors_board.f5bea9187829.json",
+  "contributors_ring": "data/contributors_ring.644ae8fd901c.json",
+  "overview": "data/overview.e3490d6acb7e.json",
+  "papers": "data/papers.7bbe6ca76f6d.json",
+  "letters": "data/letters.57590f761c03.json",
+  "eliminated": "data/eliminated.04f970f63533.json",
+  "atlas": "data/atlas.ae2c2d9b5cdf.json",
+  "vocabulary": "data/vocabulary.40de17ef7008.json",
+  "paper_credits_note-2": "data/paper_credits_note-2.6c26d513c185.json",
+  "paper_credits_note-1": "data/paper_credits_note-1.e15005c87dde.json"
+ }
+}

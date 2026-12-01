@@ -1,0 +1,18 @@
+{
+ "id": "L-meta-18723",
+ "title": "Fixing a degree-two vertex v of a graph with no 4-cycle, where G - v and G - N[v] keep an edge, saves at least three gates at false or at least four at true",
+ "formal_statement": "∀ (n : ℕ) (E : List (Fin n × Fin n)) (v u w : Fin n) (C : PEqualNP.CircuitLowerBounds.Circuit), (∀ e ∈ E, e.1 ≠ e.2) → (∀ a b c d : Fin n, a ≠ c → b ≠ d → ((a, b) ∈ E ∨ (b, a) ∈ E) → ((b, c) ∈ E ∨ (c, b) ∈ E) → ((c, d) ∈ E ∨ (d, c) ∈ E) → ((d, a) ∈ E ∨ (a, d) ∈ E) → False) → u ≠ w → ((v, u) ∈ E ∨ (u, v) ∈ E) → ((v, w) ∈ E ∨ (w, v) ∈ E) → (∀ z : Fin n, ((v, z) ∈ E ∨ (z, v) ∈ E) → z = u ∨ z = w) → (∃ e ∈ E, e.1 ≠ v ∧ e.2 ≠ v) → (∃ e ∈ E, e.1 ≠ v ∧ e.2 ≠ v ∧ e.1 ≠ u ∧ e.2 ≠ u ∧ e.1 ≠ w ∧ e.2 ≠ w) → PEqualNP.MetaComplexity.FanInTwo C → (∀ x : Fin n → Bool, C.eval (List.ofFn x) = E.any (fun e => x e.1 && x e.2)) → (∃ D : PEqualNP.CircuitLowerBounds.Circuit, PEqualNP.MetaComplexity.FanInTwo D ∧ D.size + 3 ≤ C.size ∧ ∀ x : Fin n → Bool, D.eval (List.ofFn x) = E.any (fun e => Function.update x v false e.1 && Function.update x v false e.2)) ∨ (∃ D : PEqualNP.CircuitLowerBounds.Circuit, PEqualNP.MetaComplexity.FanInTwo D ∧ D.size + 4 ≤ C.size ∧ ∀ x : Fin n → Bool, D.eval (List.ofFn x) = E.any (fun e => Function.update x v true e.1 && Function.update x v true e.2))",
+ "statement_hash": "sha256:ff27ecb569018759766ee91b6eda00aed9d9b241786327d452793dfd8192405a",
+ "plain_statement": "Let G be a graph given by a list of edges with no loops, with no cycle of length four, and let v be a vertex with exactly two neighbours u and w, such that some edge avoids v and some edge avoids v, u and w. If a circuit C of AND, OR and NOT gates, each listing at most two wires (empty AND true, empty OR false, an unproduced wire false), computes the function true exactly when both ends of some edge are true, then the function with x_v set to false has such a circuit with at least three gates fewer than C, or the function with x_v set to true has one with at least four gates fewer.",
+ "status": "conjecture",
+ "barrier": null,
+ "depends_on": [],
+ "program": "meta_complexity",
+ "seat": null,
+ "proposed_at": "2026-11-26T04:05:16.725Z",
+ "attempts": [],
+ "kind": "helper",
+ "used_by": [],
+ "status_at": "2026-11-26T04:05:16.725Z",
+ "layer": 0
+}

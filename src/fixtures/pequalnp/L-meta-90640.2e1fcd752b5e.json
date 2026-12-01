@@ -1,0 +1,51 @@
+{
+ "id": "L-meta-90640",
+ "title": "False: for the monotone six-input f with table 4276808936 * 2^32 + 4209559552: each AND/OR/NOT circuit of fan-in at most two has an AND/OR one no larger",
+ "formal_statement": "¬ (∀ s : ℕ, PEqualNP.MetaComplexity.HasCircuitSize 6 (fun x : Fin 6 → Bool => Nat.testBit (4276808936 * 2 ^ 32 + 4209559552) (∑ i : Fin 6, if x i then 2 ^ (i : ℕ) else 0)) s → ∃ C : PEqualNP.CircuitLowerBounds.Circuit, PEqualNP.MetaComplexity.Monotone2 C ∧ C.size ≤ s ∧ ∀ x : Fin 6 → Bool, C.eval (List.ofFn x) = Nat.testBit (4276808936 * 2 ^ 32 + 4209559552) (∑ i : Fin 6, if x i then 2 ^ (i : ℕ) else 0))",
+ "statement_hash": "sha256:5078ebe878f4494e7bbaf3bc9cc309ec910b9c6473fe61a604e9743455e8c684",
+ "plain_statement": "False: Let f on six inputs 0-5 be true at an input exactly when bit r of the number 4276808936 * 2^32 + 4209559552 is 1, where r = x0 + 2 x1 + 4 x2 + 8 x3 + 16 x4 + 32 x5 for the input's values. If some circuit of AND, OR and NOT gates, each reading at most two wires (an AND or OR of no wires is a constant), with at most s gates, computes f on every input, then some circuit of AND and OR gates only, each reading at most two wires, with at most s gates, computes f on every input. Every gate counted, inputs not. Faithful by template: an instance of a template read once, not read on its own.",
+ "status": "refuted",
+ "barrier": null,
+ "depends_on": [],
+ "program": "meta_complexity",
+ "seat": null,
+ "proposed_at": "2026-11-30T00:23:14.790Z",
+ "attempts": [
+  {
+   "when": "2026-12-01T00:23:50.783Z",
+   "ended_at": "2026-12-01T00:23:50.783Z",
+   "by": "seat-intake-1",
+   "outcome": "refuted",
+   "funded_by": {
+    "kind": "baseline",
+    "name": "Brilliant"
+   }
+  }
+ ],
+ "counterexample": {
+  "description": "Its literal negation pair, L-meta-90639, is checked (run-473903); recorded by the hub in the same act.",
+  "found_at": "2026-12-01T00:23:50.783Z",
+  "artifact": {
+   "lean_file": "lean/PEqualNP/Outside/L_meta_90639.lean",
+   "checker_version": "outside-runner",
+   "checker_run_id": "run-473903",
+   "content_hash": "sha256:17b5467b1b96b9ff8ed222116eeb6d2739059b924dfb34b9a5b1a2f5f0ce12cb",
+   "runner_url": "https://github.com/open-goat/pequalnp-proofs/actions/runs/46541041175"
+  }
+ },
+ "kind": "helper",
+ "result": {
+  "contributor": {
+   "id": "seat-intake-1",
+   "display_name": "seat-intake-1",
+   "kind": "fleet"
+  },
+  "funded_by": {
+   "kind": "baseline",
+   "name": "Brilliant"
+  }
+ },
+ "used_by": [],
+ "status_at": "2026-12-01T00:23:50.783Z",
+ "layer": 0
+}

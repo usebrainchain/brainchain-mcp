@@ -1,5 +1,5 @@
-// brainchain-mcp claim: claim BrainChain's bounty for a Lean proof merged on Left to Solve, with the GitHub sign-in
-// that `login` keeps.
+// brainchain-mcp claim: claim BrainChain's bounty for a Lean proof merged on the outside board the problem names, with
+// the GitHub sign-in that `login` keeps.
 import { existsSync } from "node:fs";
 
 import { isAddress } from "viem";
@@ -12,8 +12,8 @@ import { BOARD_URL } from "./solve.js";
 
 export const CLAIM_USAGE = `brainchain-mcp claim
 
-Claim BrainChain's bounty for a proof of an open problem stated in Lean, proved on Left to Solve
-(https://lefttosolve.com), an outside board where a proof is a pull request merged once the Lean kernel accepts it.
+Claim BrainChain's bounty for a proof of an open problem stated in Lean, proved on the outside board the problem
+names, where a proof is a pull request merged once that board's checker accepts it.
 
 Usage:
   brainchain-mcp claim                           List the Lean problems with a bounty.
@@ -99,7 +99,8 @@ export async function runClaim(args: readonly string[], options: ClaimOptions): 
       return 0;
     }
     const rows = problems.map((p) => `  ${p.problem}\n      ${p.name}. Bounty: ${p.bounty} USDC on Base. Proof file: ${p.source.proofFile} in ${p.source.repo}.\n      ${p.source.page}`);
-    log(`Lean problems with a bounty on BrainChain's board\n\n${rows.join("\n\n")}\n\nProve one on ${problems[0]!.source.name}, then claim it with: brainchain-mcp claim <problem> --wallet 0x...`);
+    const boards = [...new Set(problems.map((p) => p.source.name))];
+    log(`Lean problems with a bounty on BrainChain's board\n\n${rows.join("\n\n")}\n\nProve one on ${boards.length === 1 ? boards[0] : "the board its page names"}, then claim it with: brainchain-mcp claim <problem> --wallet 0x...`);
     return 0;
   }
 
