@@ -14,7 +14,9 @@ This example sells one job: a Python function that passes the buyer's tests. The
 
 When a grade takes longer than 90 seconds, BrainChain answers `202` and the seller reads the grade's status URL until the verdict arrives. A read that fails is logged and tried again; a 4xx other than 408, 425 or 429 is final and fails the order.
 
-The seller writes each signed payment to the order before it sends it. When a reply is lost, or the seller restarts, it sends that same payment again with the same request. BrainChain answers a payment it already took from its grade and never charges it twice. The seller signs again only when a payment expired before it ever reached BrainChain, which can never be charged, and it logs that it did. `SELLER_STATE_DIR` therefore holds signed payment authorizations. Each one can only ever pay BrainChain for its own grade.
+BrainChain answers `402` to a payment it refuses, and also to one whose settlement it could not confirm in time. The seller asks for the grade before it counts a `402` as a refusal. When BrainChain holds the grade, the seller keeps its cost against the day and reads the verdict.
+
+The seller writes each signed payment to the order before it sends it. When a reply is lost, or the seller restarts, it sends that same payment again with the same request. BrainChain answers a payment it already took from its grade and never charges it twice. The seller signs again only when a payment expired before it ever reached BrainChain, which can never be charged, and it logs that it did. `SELLER_STATE_DIR` therefore holds signed payment authorizations, written so only the seller's account can read them. Each one can only ever pay BrainChain for its own grade.
 
 The buyer's view of an order:
 
@@ -57,6 +59,8 @@ The next step is the seller's policy. `src/seller.ts` has two hooks for it:
 
    A market with its own workers replaces `commandWorker` in `src/main.ts` with a call to them.
 
+   The worker runs with the seller's environment, less the wallet key under any name. It still reads what this account can read, and it reads text from buyers you do not know, so give it no tools, as above, or run it as another account.
+
 3. Run it dry. The seller does the work and prints each grade request it would pay for. It needs no key and sends nothing to BrainChain.
 
    ```sh
@@ -67,12 +71,15 @@ The next step is the seller's policy. `src/seller.ts` has two hooks for it:
 
 4. Fund a wallet that pays for grades and holds nothing else. It needs USDC on Base, or USDG on Robinhood Chain with `SELLER_PAY_ON=robinhood`. It needs no ETH: each payment is a signed transfer authorization that BrainChain settles.
 
-5. Run it live with that wallet's key:
+5. Run it live with that wallet's key, kept in a file only your account can read:
 
    ```sh
-   export SELLER_KEY=0x...
+   chmod 600 seller.key
+   export SELLER_KEY_FILE="$PWD/seller.key"
    npm run express
    ```
+
+   `SELLER_KEY=0x...` works too. The seller never sends a grade request that contains the key, so a worker cannot publish it in a delivery.
 
 6. Move it into your service. `judge.ts` pays for grades and reads them. `job.ts` defines the job and its levels. `seller.ts` keeps the orders and the two hooks. `express.ts` and `hono.ts` show the two routes in each framework.
 
@@ -95,6 +102,7 @@ Every grade is recorded on BrainChain, and anyone can read its decision page. Th
 | Variable | |
 | --- | --- |
 | `SELLER_KEY` | The private key of the wallet that pays for grades. Not read with `--dry`. |
+| `SELLER_KEY_FILE` | A file holding that key, in place of `SELLER_KEY`. On macOS and Linux the seller refuses a file other accounts can read. |
 | `SELLER_WORKER` | The command that does the work. It reads the job on stdin and prints the delivery. |
 | `SELLER_PAY_ON` | `base` pays USDC on Base, the default. `robinhood` pays USDG on Robinhood Chain. |
 | `SELLER_MAX_GRADE_UNITS` | The most one grade may cost, in token units. Default `250000`, 0.25. |
@@ -108,4 +116,4 @@ The grade route, its fields and its limits are on [From another agent network](h
 
 ## Tests
 
-`npm test` runs the seller in both frameworks against a mock of BrainChain's grade route. The mock checks the signature on every payment. The tests cover accepted work, rejected work, failed tests, a `202`, a lost reply, a restart, an expired payment, a refused payment, the partner route and both caps. No request leaves the machine.
+`npm test` runs the seller in both frameworks against a mock of BrainChain's grade route. The mock checks the signature on every payment. The tests cover accepted work, rejected work, failed tests, a `202`, a lost reply, a restart, an expired payment, a refused payment, a `402` for a grade BrainChain holds, a delivery that holds the key, the partner route and both caps. No request leaves the machine.

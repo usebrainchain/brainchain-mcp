@@ -23,14 +23,13 @@ import {
 } from "viem";
 
 import { formatUnits, type BondsConfig, type Config } from "./config.js";
+import { remember, SETTLED_BLOCKS, STRETCH_BLOCKS } from "./history.js";
 import type { Limits, Refusal } from "./limits.js";
 import { brief, erc20, firstLine, sentence } from "./payments.js";
 import { BPS, bondTerms, CHECK_CONFIRM_SEC, CHECK_HOLD_SEC, DeedStatus, FEE_BPS, MIN_BOND, MISSED_TO, proofIndexAbi, shippedAbi, taskBoardAbi, taskOfCheck, TaskStatus, type BondTerms } from "./shipped.js";
 
 /** Gas the transactions take, measured on a fork of Robinhood Chain, with room. */
 const GAS = { approve: 60_000n, create: 1_100_000n };
-const DEED_BATCH = 200;
-const DEED_SCAN = 5_000;
 
 export interface TaskFacts {
   poster: Address;
@@ -125,19 +124,22 @@ export function createBondChain(bonds: BondsConfig, account: PrivateKeyAccount, 
     return { hash, receipt };
   }
 
+  /** The wallet's deeds created in a stretch of blocks; one that has settled is read once. */
+  const created = new Map<string, Promise<bigint[]>>();
+  const createdIn = (from: bigint, to: bigint) =>
+    client.getContractEvents({ ...registry, eventName: "DeedCreated", args: { creator: account.address }, fromBlock: from, toBlock: to, strict: true }).then((logs) => logs.map((log) => log.args.deedId));
+
   async function deedsOn(task: bigint): Promise<BondView[]> {
     if (!bonds.proofIndex) return [];
-    const count = Number(await client.readContract({ ...registry, functionName: "deedCount" }));
-    const floor = Math.max(0, count - DEED_SCAN);
+    // Every deed the wallet ever made, however many others came after: the registry lists deeds only by number.
+    const newest = await client.getBlockNumber();
     const mine: bigint[] = [];
-    for (let to = count; to > floor; to -= DEED_BATCH) {
-      const ids = Array.from({ length: Math.min(DEED_BATCH, to - floor) }, (_, i) => BigInt(to - i));
-      const cores = await client.multicall({ contracts: ids.map((id) => ({ ...registry, functionName: "core", args: [id] }) as const), allowFailure: false });
-      ids.forEach((id, i) => {
-        if (cores[i]![0].toLowerCase() === account.address.toLowerCase()) mine.push(id);
-      });
+    for (let from = BigInt(bonds.registryBlock); from <= newest; from += STRETCH_BLOCKS) {
+      const to = from + STRETCH_BLOCKS - 1n;
+      mine.push(...(await (to + SETTLED_BLOCKS > newest ? createdIn(from, newest) : remember(created, `${from}`, () => createdIn(from, to)))));
     }
     if (mine.length === 0) return [];
+    mine.sort((a, b) => (a < b ? 1 : -1));
     const deeds = await client.multicall({ contracts: mine.map((id) => ({ ...registry, functionName: "getDeed", args: [id] }) as const), allowFailure: false });
     return mine.flatMap((deed, i) => {
       const d = deeds[i]!;

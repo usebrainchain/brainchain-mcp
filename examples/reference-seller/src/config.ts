@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import type { Address, Hex } from "viem";
@@ -25,6 +26,16 @@ export interface Settings {
   port: number;
 }
 
+/** The key in SELLER_KEY_FILE, which only this account may read. Its content is never repeated in a message. */
+function readKeyFile(file: string): { key?: string } | { problem: string } {
+  try {
+    if (process.platform !== "win32" && (statSync(file).mode & 0o077) !== 0) return { problem: `SELLER_KEY_FILE ${file} can be read by other accounts. Run chmod 600 on it.` };
+    return { key: readFileSync(file, "utf8").trim() || undefined };
+  } catch (error) {
+    return { problem: `SELLER_KEY_FILE ${file} cannot be read (${(error as NodeJS.ErrnoException).code ?? "error"}).` };
+  }
+}
+
 /** The seller's settings from its environment, or what is wrong with them. With `dry`, no key is read and nothing is paid. */
 export function loadSettings(env: Record<string, string | undefined>, dry: boolean): Settings | string {
   const value = (name: string) => env[name]?.trim() || undefined;
@@ -44,10 +55,13 @@ export function loadSettings(env: Record<string, string | undefined>, dry: boole
   if (maxUnits === undefined) return "SELLER_MAX_GRADE_UNITS is the most one grade may cost, in token units: 250000 is 0.25.";
   const dailyUnits = units("SELLER_DAILY_UNITS", 2_500_000n);
   if (dailyUnits === undefined) return "SELLER_DAILY_UNITS is the most grades may cost in a UTC day, in token units: 2500000 is 2.50.";
-  const raw = value("SELLER_KEY");
-  const key = raw && !raw.startsWith("0x") ? `0x${raw}` : raw;
+  const keyFile = value("SELLER_KEY_FILE");
+  if (keyFile && value("SELLER_KEY")) return "Set SELLER_KEY or SELLER_KEY_FILE, not both.";
+  const raw = keyFile && !dry ? readKeyFile(keyFile) : { key: value("SELLER_KEY") };
+  if ("problem" in raw) return raw.problem;
+  const key = raw.key && !raw.key.startsWith("0x") ? `0x${raw.key}` : raw.key;
   if (!dry && (!key || !/^0x[0-9a-fA-F]{64}$/.test(key))) {
-    return "SELLER_KEY is the private key of the wallet that pays for grades, 64 hex characters. Run with --dry to print the grade requests without one.";
+    return `${keyFile ? "SELLER_KEY_FILE names a file that holds" : "SELLER_KEY is"} the private key of the wallet that pays for grades, 64 hex characters. Run with --dry to print the grade requests without one.`;
   }
   const worker = value("SELLER_WORKER");
   if (!worker) return "SELLER_WORKER is the command that does the work. It reads the job on stdin and prints the delivery.";

@@ -1,13 +1,30 @@
 // The daily limit is kept on disk, so restarting the server, or a second server
 // paying from the same wallet, does not reset what the wallet may spend today.
-import { accessSync, constants, existsSync, mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, existsSync, mkdirSync, readlinkSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { dirname, resolve } from "node:path";
 
+/** A lock that names no holder this machine can ask about is judged abandoned at this age. */
 const LOCK_STALE_MS = 10_000;
 const LOCK_WAIT_MS = 5_000;
 /** Clearing a lock takes a few system calls, so a marker older than this was left by a crash. */
 const TAKEOVER_STALE_MS = 5_000;
+
+/** Where a pid names one process: this machine and, on Linux, this container's process namespace. */
+function pidSpace(): string {
+  try {
+    return `${hostname()} ${readlinkSync("/proc/self/ns/pid")}`;
+  } catch {
+    return hostname();
+  }
+}
+
+/** Written into each lock this process takes. The id tells it apart from an earlier process that had the same pid. */
+const self = { pid: process.pid, space: pidSpace(), id: randomUUID() };
+/** The locks this process holds right now. */
+const holding = new Set<string>();
 
 export interface Reservation {
   day: string;
@@ -60,26 +77,72 @@ export function stateDirProblem(dir: string): string | undefined {
 /** How long ago a file was last written, or 0 when it is gone. */
 const ageOf = (file: string) => stat(file).then((s) => Date.now() - s.mtimeMs, () => 0);
 
+async function claim(file: string): Promise<void> {
+  const handle = await open(file, "wx");
+  holding.add(resolve(file));
+  try {
+    await handle.writeFile(JSON.stringify(self));
+  } catch (error) {
+    await handle.close();
+    await free(file);
+    throw error;
+  }
+  await handle.close();
+}
+
+async function free(file: string): Promise<void> {
+  holding.delete(resolve(file));
+  await rm(file, { force: true });
+}
+
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the process runs under another account.
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 /**
- * Removes a lock left by a process that died mid-write. The marker lets one
- * process at a time judge and remove it, since removing a lock another process
- * has just taken would give the lock to both.
+ * Whether the process that took a lock has gone without removing it. A live holder keeps its lock however long it
+ * takes. A lock that names no holder, from an older version or still being written, or one taken on another machine
+ * or in another container, whose processes cannot be asked about, goes by its age.
  */
-async function clearStale(lockPath: string): Promise<boolean> {
+async function abandoned(file: string, staleMs: number): Promise<boolean> {
+  let holder: { pid?: unknown; space?: unknown; id?: unknown } | undefined;
+  try {
+    holder = JSON.parse(await readFile(file, "utf8")) as typeof holder;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+  }
+  const pid = holder?.pid;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 || holder?.space !== self.space) return (await ageOf(file)) > staleMs;
+  if (pid === self.pid) return holder.id !== self.id || !holding.has(resolve(file));
+  return !running(pid);
+}
+
+/**
+ * Removes a lock its holder left behind. The marker lets one process at a time judge and remove it, since removing a
+ * lock another process has just taken would give the lock to both.
+ */
+async function clearAbandoned(lockPath: string): Promise<boolean> {
+  if (!(await abandoned(lockPath, LOCK_STALE_MS))) return false;
   const marker = `${lockPath}.takeover`;
   try {
-    await (await open(marker, "wx")).close();
+    await claim(marker);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    if ((await ageOf(marker)) >= TAKEOVER_STALE_MS) await rm(marker, { force: true });
+    if (await abandoned(marker, TAKEOVER_STALE_MS)) await rm(marker, { force: true });
     return false;
   }
   try {
-    if ((await ageOf(lockPath)) <= LOCK_STALE_MS) return false;
+    if (!(await abandoned(lockPath, LOCK_STALE_MS))) return false;
     await rm(lockPath, { force: true });
     return true;
   } finally {
-    await rm(marker, { force: true });
+    await free(marker);
   }
 }
 
@@ -93,19 +156,19 @@ export function dailyLedger(path: string, limit: bigint, now: () => number = Dat
     const deadline = Date.now() + LOCK_WAIT_MS;
     for (;;) {
       try {
-        await (await open(lockPath, "wx")).close();
+        await claim(lockPath);
         break;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new Error(stateDirMessage(dirname(path), error));
       }
-      if ((await ageOf(lockPath)) > LOCK_STALE_MS && (await clearStale(lockPath))) continue;
+      if (await clearAbandoned(lockPath)) continue;
       if (Date.now() > deadline) throw new Error(`The daily spending record at ${path} is locked by another process; try again`);
       await new Promise((r) => setTimeout(r, 50));
     }
     try {
       return await work();
     } finally {
-      await rm(lockPath, { force: true });
+      await free(lockPath);
     }
   }
 

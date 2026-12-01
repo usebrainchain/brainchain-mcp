@@ -1,13 +1,15 @@
+import { spawn, spawnSync } from "node:child_process";
+import { readlinkSync } from "node:fs";
 import { chmod, mkdtemp, readFile, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 
 import { dailyLedger, stateDirProblem } from "./daily.js";
 
-// Slows chosen reads, so two processes judging the same stale lock can be lined up at will.
-const slow = vi.hoisted(() => ({ lockStatMs: 0, recordReadMs: 0 }));
+// Slows chosen reads and writes, so two processes judging the same lock can be lined up at will.
+const slow = vi.hoisted(() => ({ lockStatMs: 0, recordReadMs: 0, recordWriteMs: 0 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   const later = <T>(ms: number, value: Promise<T>) => (ms ? value.finally(() => new Promise((r) => setTimeout(r, ms))) : value);
@@ -15,10 +17,20 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     ...fs,
     stat: ((file: string) => later(file.endsWith(".lock") ? slow.lockStatMs : 0, fs.stat(file))) as typeof fs.stat,
     readFile: ((file: string, options: "utf8") => later(file.endsWith(".json") ? slow.recordReadMs : 0, fs.readFile(file, options))) as typeof fs.readFile,
+    writeFile: ((file: string, data: string, options: object) => later(file.endsWith(".tmp") ? slow.recordWriteMs : 0, fs.writeFile(file, data, options))) as typeof fs.writeFile,
   };
 });
 
 const DAY = Date.parse("2026-11-02T12:00:00Z");
+
+// What a lock names as where its pid lives, as the ledger writes it on this machine.
+const here = (() => {
+  try {
+    return `${hostname()} ${readlinkSync("/proc/self/ns/pid")}`;
+  } catch {
+    return hostname();
+  }
+})();
 
 async function ledgerAt(limit: bigint) {
   const path = join(await mkdtemp(join(tmpdir(), "daily-")), "spend.json");
@@ -106,5 +118,65 @@ describe("daily ledger", () => {
     } finally {
       Object.assign(slow, { lockStatMs: 0, recordReadMs: 0 });
     }
+  });
+
+  it("never takes the lock from a live holder, however long it holds it", async () => {
+    const { path, ledger } = await ledgerAt(1n);
+    const other = dailyLedger(path, 1n, () => DAY);
+    // The holder stalls inside its write until its lock looks twenty seconds old.
+    slow.recordWriteMs = 300;
+    try {
+      const first = ledger.reserve(1n);
+      await new Promise((r) => setTimeout(r, 100));
+      const old = new Date(Date.now() - 20_000);
+      await utimes(`${path}.lock`, old, old);
+      const results = await Promise.all([first, other.reserve(1n)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ day: "2026-11-02", units: "1" });
+    } finally {
+      slow.recordWriteMs = 0;
+    }
+  });
+
+  it("waits for another live process that holds the lock, and takes it once that process has gone", { timeout: 10_000 }, async () => {
+    const { path, ledger } = await ledgerAt(5n);
+    const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"]);
+    const gone = new Promise((r) => holder.once("exit", r));
+    try {
+      await writeFile(`${path}.lock`, JSON.stringify({ pid: holder.pid, space: here, id: "another process" }));
+      const old = new Date(Date.now() - 60_000);
+      await utimes(`${path}.lock`, old, old);
+      let settled = false;
+      const reserved = ledger.reserve(1n).finally(() => (settled = true));
+      await new Promise((r) => setTimeout(r, 300));
+      expect(settled).toBe(false);
+      holder.kill();
+      await gone;
+      expect(await reserved).toBeDefined();
+    } finally {
+      holder.kill();
+    }
+  });
+
+  it.each([
+    ["a process that has exited", () => ({ pid: spawnSync(process.execPath, ["-e", ""]).pid, space: here, id: "exited" })],
+    ["an earlier process that had this pid", () => ({ pid: process.pid, space: here, id: "earlier" })],
+  ])("takes a fresh lock left by %s at once", async (_, holder) => {
+    const { path, ledger } = await ledgerAt(5n);
+    await writeFile(`${path}.lock`, JSON.stringify(holder()));
+    const started = Date.now();
+    expect(await ledger.reserve(1n)).toBeDefined();
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it.each([
+    ["another machine", { pid: process.pid, space: "elsewhere", id: "x" }],
+    ["no usable pid", { pid: 0, space: here, id: "x" }],
+  ])("judges a lock from %s by its age", async (_, holder) => {
+    const { path, ledger } = await ledgerAt(5n);
+    await writeFile(`${path}.lock`, JSON.stringify(holder));
+    const old = new Date(Date.now() - 60_000);
+    await utimes(`${path}.lock`, old, old);
+    expect(await ledger.reserve(1n)).toBeDefined();
   });
 });

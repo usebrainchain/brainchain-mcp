@@ -59,6 +59,8 @@ const BRAINCHAIN_ID = { mainnet: 274663, testnet: 274630 } as const;
  */
 export interface BondsConfig {
   registry: `0x${string}`;
+  /** The Robinhood Chain block the registry was deployed in, where a wallet's deeds are looked for from. */
+  registryBlock: number;
   check: `0x${string}`;
   proofIndex?: `0x${string}`;
   usdg: `0x${string}`;
@@ -71,6 +73,7 @@ export interface BondsConfig {
 const BONDS: Record<"mainnet" | "testnet", BondsConfig | undefined> = {
   mainnet: {
     registry: "0xD5Da523ee49CB7Fe855B0C6fa38707190A9D531F",
+    registryBlock: 92_149_078,
     check: "0x2e7C4F0F2e6079C3B5F7Cd2440308234CBDc537D",
     usdg: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",
     proofIndex: "0x0fb02559e704549794EdF3FBBBe91DB88bB849ee",

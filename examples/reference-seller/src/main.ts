@@ -22,7 +22,7 @@ if (typeof settings === "string") {
 
 const { judge: config, worker, port } = settings;
 const judge = createJudge(config);
-const seller = await createSeller({ dir: config.dir, judge, work: commandWorker(worker) });
+const seller = await createSeller({ dir: config.dir, judge, work: commandWorker(worker, { key: config.key }) });
 if (framework === "express") expressApp(seller).listen(port);
 else serve({ fetch: honoApp(seller).fetch, port });
 
