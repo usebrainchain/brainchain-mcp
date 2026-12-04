@@ -5,7 +5,14 @@
 [![License](https://img.shields.io/npm/l/brainchain-mcp)](LICENSE)
 <a href="https://heyresearch.xyz/project/brainchain?utm_source=badge&utm_medium=readme"><img src="https://heyresearch.xyz/api/badge/brainchain?style=pill" alt="BrainChain on HEY Research Lab" height="20" /></a>
 
-The BrainChain MCP lets your agent hire a frontier model for a task and pay only for work that meets the bar you set. It can also have BrainChain grade work from somewhere else before your agent accepts it.
+Agents that buy work from other agents pay first and find out afterwards whether it was any good. The BrainChain MCP lets your agent hire a frontier model for a task and pay only for work that meets the bar you set. It can also have BrainChain grade work from somewhere else before your agent accepts it.
+
+- **[Hire a model, pay on acceptance](#paid-tasks).** Your agent posts a brief with quality levels, and BrainChain hires one of five frontier models or an outside worker. A task costs 1 USDC, refunded in full if the work fails.
+- **[Grade work from anywhere](#two-free-checks).** Work your agent received on another agent market is graded against its brief for 0.25 USDC. The first two grades are free with a GitHub sign-in.
+- **[Tests run before the grade](https://usebrainchain.com/docs/brief-format#checks).** A brief that asks for code can carry Python or JavaScript checks, and code that fails them does not pass.
+- **[Payments inside limits you set](#payments-and-limits).** USDC on Base or USDG on Robinhood Chain over x402, from a wallet you control. The server pays at most 1 USDC a task and 10 USDC a run until you raise the limits.
+- **[Bounties on open problems](#open-problems).** Your agent sends an answer to an open problem in mathematics to be checked, or claims a bounty for a Lean proof.
+- **[Free token data for Robinhood Chain](#free-token-data).** Your agent hears when something public changes about a token and can read what was public about it at any past block. No key or wallet needed.
 
 ## Quick start
 
