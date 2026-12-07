@@ -14,7 +14,7 @@ const mandateAbi = parseAbi([
   "function tokens(uint256) view returns (address)",
   "function venues(address) view returns (address pool, address feed, bool live)",
 ]);
-const tokenAbi = parseAbi(["function symbol() view returns (string)", "function uiMultiplier() view returns (uint256)"]);
+const tokenAbi = parseAbi(["function symbol() view returns (string)"]);
 const poolAbi = parseAbi([
   "function token0() view returns (address)",
   "function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)",
@@ -29,7 +29,7 @@ export const PREMIUMS_TOOL: Tool = {
     "the premium in percent and the feed's age, for each stock on BrainChain's list (today NVDA, SPY, AAPL, TSLA, GOOGL, META and MSFT). " +
     "Read from the chain, free, no key and no payment. Over a weekend the feeds stand still and the pools keep trading. " +
     "usMarketOpen is true during the regular session, 09:30 to 16:00 New York time, Monday to Friday; it does not know exchange holidays or early closes. " +
-    "Prices are in USDG per token with each token's split multiplier applied. A stock that cannot be priced just now is listed under unpriced, with the reason. " +
+    "Prices are in USDG per token. Each Chainlink feed already quotes one token, split multiplier included, so its price is shown as published. A stock that cannot be priced just now is listed under unpriced, with the reason. " +
     "Not advice; stock tokens on Robinhood Chain are not available to US persons.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   annotations: { readOnlyHint: true, openWorldHint: true },
@@ -110,7 +110,6 @@ export async function stockPremiums(reader: ChainReader, now = new Date()): Prom
     allowFailure: true,
     contracts: live.flatMap((v) => [
       { address: v.token, abi: tokenAbi, functionName: "symbol" as const },
-      { address: v.token, abi: tokenAbi, functionName: "uiMultiplier" as const },
       { address: v.pool, abi: poolAbi, functionName: "token0" as const },
       { address: v.pool, abi: poolAbi, functionName: "slot0" as const },
       { address: v.feed, abi: feedAbi, functionName: "latestRoundData" as const },
@@ -120,8 +119,8 @@ export async function stockPremiums(reader: ChainReader, now = new Date()): Prom
   const stocks: StockPremium[] = [];
   const unpriced: UnpricedStock[] = [];
   live.forEach((v, i) => {
-    const row = reads.slice(i * 5, i * 5 + 5);
-    const [symbol, multiplier, token0, slot0, round] = row.map((read) => read.result) as [string | undefined, bigint, Address, [bigint, ...unknown[]], [bigint, bigint, bigint, bigint, bigint]];
+    const row = reads.slice(i * 4, i * 4 + 4);
+    const [symbol, token0, slot0, round] = row.map((read) => read.result) as [string | undefined, Address, [bigint, ...unknown[]], [bigint, bigint, bigint, bigint, bigint]];
     const reason = row.some((read) => read.status !== "success")
       ? "Its token, pool or feed could not be read just now."
       : slot0[0] === 0n
@@ -134,7 +133,9 @@ export async function stockPremiums(reader: ChainReader, now = new Date()): Prom
       return;
     }
     const spot = spotFromSlot0(slot0[0], token0);
-    const feed = (round[1] * multiplier) / 10n ** 20n;
+    // The feed quotes one token with its multiplier already in it (Robinhood Chain's oracle docs), so it is read as is:
+    // 8-decimal USD to 6-decimal USDG, the same mark the desks' mandate prices with.
+    const feed = round[1] / 100n;
     // Rounded to whole basis points before the sign is read, so a premium that rounds to nothing never prints as -0.00.
     const bps = feed === 0n ? 0 : Math.round(Number(((spot - feed) * 1_000_000n) / feed) / 100);
     const updatedAt = Number(round[3]);
