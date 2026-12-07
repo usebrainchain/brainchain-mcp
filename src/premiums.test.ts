@@ -19,21 +19,25 @@ interface Venue {
   feed: string;
   live: boolean;
   symbol: string;
-  multiplier: bigint;
   token0: string;
   sqrtPriceX96: bigint;
   answer: bigint;
 }
 
 // Read from Robinhood Chain on 2026-11-04: USDG is token0 in the NVDA pool.
-const nvda: Venue = { token: NVDA, pool: POOL, feed: FEED, live: true, symbol: "NVDA", multiplier: 1000775159164630595n, token0: USDG, sqrtPriceX96: 5594113873511672267928782461116692n, answer: 20041773531n };
+const nvda: Venue = { token: NVDA, pool: POOL, feed: FEED, live: true, symbol: "NVDA", token0: USDG, sqrtPriceX96: 5594113873511672267928782461116692n, answer: 20041773531n };
 const dead: Venue = { ...nvda, token: "0x0000000000000000000000000000000000000001", live: false };
 // The stock is token0, and 2^80 prices it at 1e18 >> 32 units: 232.830643 USDG a token.
-const spy: Venue = { token: SPY, pool: SPY_POOL, feed: SPY_FEED, live: true, symbol: "SPY", multiplier: 10n ** 18n, token0: SPY, sqrtPriceX96: 2n ** 80n, answer: 23283064300n };
+const spy: Venue = { token: SPY, pool: SPY_POOL, feed: SPY_FEED, live: true, symbol: "SPY", token0: SPY, sqrtPriceX96: 2n ** 80n, answer: 23283064300n };
 
-/** The mandate lists `venues`; a read named in `failing` reverts, as a multicall with allowFailure reports it. */
-function readerOf(venues: Venue[], failing: { address: string; functionName: string }[] = []): ChainReader {
+/**
+ * The mandate lists `venues`; a read named in `failing` reverts, as a multicall with allowFailure reports it. Every read
+ * asked for lands in `asked`. A token's `uiMultiplier` is answered (NVDA's on 2 December, 1.001882) so a caller that
+ * multiplied by it again would get a wrong price rather than an error.
+ */
+function readerOf(venues: Venue[], failing: { address: string; functionName: string }[] = [], asked: string[] = []): ChainReader {
   const reads = (address: string, functionName: string, args?: unknown[]): unknown => {
+    asked.push(functionName);
     if (address === MANDATE && functionName === "tokens") return venues[Number(args?.[0])]!.token;
     if (address === MANDATE && functionName === "venues") {
       const v = venues.find((venue) => venue.token === args?.[0])!;
@@ -41,7 +45,7 @@ function readerOf(venues: Venue[], failing: { address: string; functionName: str
     }
     const v = venues.find((venue) => [venue.token, venue.pool, venue.feed].includes(address))!;
     if (functionName === "symbol") return v.symbol;
-    if (functionName === "uiMultiplier") return v.multiplier;
+    if (functionName === "uiMultiplier") return 1001882000000000000n;
     if (functionName === "token0") return v.token0;
     if (functionName === "slot0") return [v.sqrtPriceX96, 223309, 0, 0, 0, 0, true];
     if (functionName === "latestRoundData") return [1n, v.answer, 0n, 1793825722n, 1n];
@@ -86,10 +90,18 @@ describe("stockPremiums", () => {
     expect(board.usMarketOpen).toBe(false);
     expect(board.stocks).toHaveLength(1);
     const [nvda] = board.stocks;
-    expect(nvda).toMatchObject({ symbol: "NVDA", token: NVDA, pool: POOL, chainlinkPrice: "200.57", feedUpdatedAt: "2026-11-04T20:55:22.000Z" });
-    expect(nvda!.poolPrice).toMatch(/^200\.5\d$/);
-    expect(nvda!.premiumPct).toMatch(/^[+-]0\.0\d$/);
+    // Pool 200.584126 against the feed's 200.41773531: +0.083%.
+    expect(nvda).toMatchObject({ symbol: "NVDA", token: NVDA, pool: POOL, poolPrice: "200.58", chainlinkPrice: "200.42", premiumPct: "+0.08", feedUpdatedAt: "2026-11-04T20:55:22.000Z" });
     expect(nvda!.feedAgeSeconds).toBe(1478);
+  });
+
+  it("reads the feed as published, since it already quotes one token with its multiplier in it", async () => {
+    const asked: string[] = [];
+    const [stock] = (await stockPremiums(readerOf([{ ...spy, answer: 12942310000n }], [], asked), new Date("2026-11-04T21:20:00Z"))).stocks;
+    expect(stock!.chainlinkPrice).toBe("129.42");
+    expect(asked).not.toContain("uiMultiplier");
+    expect(PREMIUMS_TOOL.description).toContain("Each Chainlink feed already quotes one token, split multiplier included");
+    expect(PREMIUMS_TOOL.description).not.toContain("multiplier applied");
   });
 
   it("prices every other stock when one stock's token, pool or feed reverts, and says which could not be priced", async () => {
