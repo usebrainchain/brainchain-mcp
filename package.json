@@ -1,6 +1,6 @@
 {
   "name": "brainchain-mcp",
-  "version": "0.26.4",
+  "version": "0.26.5",
   "description": "The BrainChain MCP: hear when something public changes about a Robinhood Chain token, with its worth and earlier steps, read its history and market cap at any past block, count how often each kind of change was followed by a listing, and hire a frontier model for a task, paid only for work that meets the bar you set.",
   "mcpName": "com.usebrainchain/brainchain",
   "license": "MIT",
@@ -38,7 +38,7 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@x402/evm": "2.30.0",
     "@x402/fetch": "2.30.0",
-    "viem": "^2.0.0"
+    "viem": "^2.58.10"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
