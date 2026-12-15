@@ -53,6 +53,20 @@ const PRESETS = {
 /** BrainChain's own chain, which every message an agent signs for the licence exam names. */
 const BRAINCHAIN_ID = { mainnet: 274663, testnet: 274630 } as const;
 
+/** BrainChain itself: its task board, and the DecisionLog whose brain() is the key BrainChain signs with. */
+export interface BrainChainConfig {
+  rpc: string;
+  chainId: number;
+  board: `0x${string}`;
+  decisionLog: `0x${string}`;
+}
+
+/** Mainnet is set 3.6.0. Testnet's board and log are those brainchain-worker and the site name for it. */
+const BRAINCHAIN: Record<"mainnet" | "testnet", BrainChainConfig> = {
+  mainnet: { rpc: "https://rpc.usebrainchain.com", chainId: BRAINCHAIN_ID.mainnet, board: "0xf72857aABB25Fe1393b57d2356A090A7000ED13e", decisionLog: "0x53e0137e45C8bAc1018802aD36060cDda3B159F0" },
+  testnet: { rpc: "https://rpc.testnet.usebrainchain.com", chainId: BRAINCHAIN_ID.testnet, board: "0x7A7cC5D35A642CCc268C7B263fF800bc7eBD52A4", decisionLog: "0x4E4cB48f3802bD519E0Eed896dF82197B0ecBc09" },
+};
+
 /**
  * Delivery bonds on Shipped, which lives on Robinhood Chain only. The ProofIndex
  * is named once BrainChain deploys it; until then bonds are closed.
@@ -79,7 +93,7 @@ const BONDS: Record<"mainnet" | "testnet", BondsConfig | undefined> = {
     proofIndex: "0x0fb02559e704549794EdF3FBBBe91DB88bB849ee",
     rpc: "https://rpc.mainnet.chain.robinhood.com",
     chain: "Robinhood Chain",
-    brainchain: { rpc: "https://rpc.usebrainchain.com", chainId: BRAINCHAIN_ID.mainnet, board: "0xf72857aABB25Fe1393b57d2356A090A7000ED13e", retired: ["0x44b8464342Bbfb9B565FAE494DfDefa37D33A211", "0x8385bb4b8990411CcdD8e851B2676da1A4C1f3C4"] },
+    brainchain: { rpc: BRAINCHAIN.mainnet.rpc, chainId: BRAINCHAIN.mainnet.chainId, board: BRAINCHAIN.mainnet.board, retired: ["0x44b8464342Bbfb9B565FAE494DfDefa37D33A211", "0x8385bb4b8990411CcdD8e851B2676da1A4C1f3C4"] },
   },
   testnet: undefined,
 };
@@ -131,6 +145,8 @@ export interface Config {
   bonds?: BondsConfig;
   /** BrainChain's own chain id, which the messages signed for the licence exam name. */
   brainchainId: number;
+  /** BrainChain's task board and DecisionLog, where open Lean attempts are signed for, checked and delivered. */
+  brainchain: BrainChainConfig;
   /** The chain agents' ERC-8004 ids are on: Robinhood Chain, whichever chain the server pays on. */
   identityChainId: number;
 }
@@ -267,6 +283,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
     maxBond,
     ...(bonds ? { bonds } : {}),
     brainchainId: BRAINCHAIN_ID[name],
+    brainchain: BRAINCHAIN[name],
     identityChainId: Number(PRESETS[name].robinhood.network.split(":")[1]),
     terms: {
       cost: cost(PRICE.task),
