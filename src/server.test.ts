@@ -89,10 +89,11 @@ describe("the server", () => {
     expect(text(post)).not.toMatch(/-e BRAINCHAIN_PAYER_KEY=/);
     expect(reads).toHaveLength(0);
 
+    // Only the wallet that paid reads an order, so without a key there is nothing to sign the read with, and nothing is asked.
     const get = await client.callTool({ name: GET_TASK_NAME, arguments: { order } });
-    expect(get.isError).toBe(false);
-    expect(JSON.parse(text(get))).toMatchObject({ order, done: false });
-    expect(reads).toEqual([`https://brain.testnet.usebrainchain.com/x402/tasks/${order}`]);
+    expect(get.isError).toBe(true);
+    expect(text(get)).toContain("No paying key is set");
+    expect(reads).toHaveLength(0);
   });
 
   it("reads the licence exam without a key, and asks for the key before it signs for a sitting, a delivery or the briefs", async () => {
@@ -280,7 +281,7 @@ describe("the server", () => {
     }
   });
 
-  it("reports a key it cannot use once at startup, leads the post tool with it, and still reads orders", async () => {
+  it("reports a key it cannot use once at startup, leads the post tool and the order read with it, and still reads grades", async () => {
     const fetchImpl = (async () => new Response(JSON.stringify({ order, state: "posted", task: { status: "hired" } }))) as typeof fetch;
     for (const [env, problem] of [
       [{ BRAINCHAIN_PAYER_KEY: "abc" }, "BRAINCHAIN_PAYER_KEY must be 64 hex characters"],
@@ -292,14 +293,15 @@ describe("the server", () => {
       expect(logged).toHaveLength(1);
       expect(logged[0]).toContain(problem);
       const { tools } = await client.listTools();
-      // Reading a bond and delivering an exam item need the key too, so all six tools lead with the problem.
-      for (const name of [POST_TASK_NAME, GRADE_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME]) {
+      // Reading an order or a bond and delivering an exam item need the key too, so all seven tools lead with the problem.
+      for (const name of [POST_TASK_NAME, GET_TASK_NAME, GRADE_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME]) {
         expect(tools.find((tool) => tool.name === name)!.description).toMatch(/^Invalid setting: /);
         expect(tools.find((tool) => tool.name === name)!.description).toContain(problem);
       }
       // The tools that need the key answer with the problem, on a network where bonds are closed too.
       for (const call of [
         { name: POST_TASK_NAME, arguments: task },
+        { name: GET_TASK_NAME, arguments: { order } },
         { name: GRADE_NAME, arguments: grade },
         { name: BOND_TASK_NAME, arguments: { task: "12", amount: "5" } },
         { name: BOND_STATUS_NAME, arguments: { task: "12" } },
@@ -313,7 +315,6 @@ describe("the server", () => {
           expect(text(result)).toContain("stop and tell your operator");
         }
       }
-      expect((await client.callTool({ name: GET_TASK_NAME, arguments: { order } })).isError).toBe(false);
       expect((await client.callTool({ name: GET_GRADE_NAME, arguments: { grade: order } })).isError).toBe(false);
     }
   });
@@ -460,7 +461,7 @@ describe("the server", () => {
 
   it("answers an order or grade id the desk does not know as an error", async () => {
     const fetchImpl = (async () => new Response(JSON.stringify({ error: "No order with that id." }), { status: 404 })) as typeof fetch;
-    const client = await connect({}, { fetch: fetchImpl });
+    const client = await connect({ BRAINCHAIN_PAYER_KEY: KEY }, { fetch: fetchImpl });
     for (const [name, args, said] of [
       [GET_TASK_NAME, { order }, "The desk has no order with this id. Check the id: it must be one that brainchain_post_task returned."],
       [GET_GRADE_NAME, { grade: order }, "The desk has no grade with this id. Check the id: it must be one that brainchain_grade returned."],

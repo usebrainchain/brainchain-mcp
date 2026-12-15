@@ -53,8 +53,20 @@ export interface Funds {
   allowance?: bigint;
 }
 
-/** The paying wallet: it signs payments as typed data, and the exam's messages with personal_sign. */
+/** The paying wallet: it signs payments as typed data, and the exam's messages and order reads with personal_sign. */
 export type Signer = ClientEvmSigner & { signMessage(args: { message: string }): Promise<`0x${string}`> };
+
+/** How long one signed read of an order lasts; the desk takes at most a day. */
+export const READ_SECONDS = 600;
+
+/**
+ * What the wallet that paid signs to read its order, with the Unix second the signature stops working: the desk answers
+ * an order, which names the wallet and the task it paid for, to that wallet alone.
+ */
+export function readMessage(chainId: number, order: string, expires: number): string {
+  const id = order.toLowerCase();
+  return `BrainChain read v1\nchain ${chainId}\norder ${id}\nroute GET /x402/tasks/${id}\nexpires ${expires}`;
+}
 
 export interface DeskOptions {
   config: Config;
@@ -302,7 +314,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const what = kind === "task" ? "order" : "grade";
     let response: Response;
     try {
-      response = await fetchImpl(`${route[kind]}/${id}`, { signal: AbortSignal.timeout(10_000) });
+      response = await fetchImpl(`${route[kind]}/${id}`, { ...(kind === "task" ? { headers: await signedRead(id) } : {}), signal: AbortSignal.timeout(10_000) });
     } catch {
       return `the ${what} could not be read`;
     }
@@ -900,14 +912,34 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     };
   }
 
+  /** The headers that sign a read of an order as the paying wallet, for READ_SECONDS. */
+  async function signedRead(order: string): Promise<Record<string, string>> {
+    const expires = Math.floor(Date.now() / 1000) + READ_SECONDS;
+    const signature = await account().signMessage({ message: readMessage(config.brainchainId, order, expires) });
+    return { "x-brainchain-signature": signature, "x-brainchain-expires": String(expires) };
+  }
+
   async function get(order: string): Promise<unknown> {
+    // The desk answers an order only to the wallet that paid, so the read is signed with this server's paying key.
+    const headers = await signedRead(order);
     let response: Response;
     try {
-      response = await fetchImpl(`${endpoint}/${order}`, { signal: AbortSignal.timeout(20_000) });
+      response = await fetchImpl(`${endpoint}/${order}`, { headers, signal: AbortSignal.timeout(20_000) });
     } catch (error) {
       return { order, error: `Could not reach the desk (${firstLine(error)}).`, done: false, next: "Read the order again after retryAfterSeconds.", retryAfterSeconds: 30 };
     }
     const view = await jsonObject(response);
+    if (response.status === 410) {
+      return {
+        order,
+        state: "deleted",
+        ...(typeof view?.deletedAt === "string" ? { deletedAt: view.deletedAt } : {}),
+        done: true,
+        next: "The desk deleted this order's data, at the paying wallet's request or once its retention ran out. What is on chain stays, as do the task's decisions and receipt.",
+      };
+    }
+    // Only the wallet that paid reads an order: this server's wallet did not pay for this one.
+    if (response.status === 403) throw new Error(`This order was paid by another wallet, and only the wallet that paid can read it. This server signs with ${account().address}.`);
     if (response.status === 404) {
       if (paid.has(keyed("grade", order))) throw new Error("This id is a grade, not a task's order. Read it with brainchain_get_grade.");
       const at = paid.get(keyed("task", order))?.at;

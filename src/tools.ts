@@ -234,21 +234,28 @@ export const GET_GRADE_TOOL: Tool = {
   annotations: { readOnlyHint: true, openWorldHint: true },
 };
 
-export const GET_TASK_TOOL: Tool = {
-  name: GET_TASK_NAME,
-  title: "Read a BrainChain order",
-  description:
-    "Read an order from brainchain_post_task: the payment, the task's status on BrainChain, the grade, the result text once the work is accepted, and the refund transaction if it is not. " +
-    `A result over ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units (${UNITS}) is cut there, ending with a link to the full text. ` +
-    "Call again after `retryAfterSeconds` until `done` is true. `next` says what the order's state means and what to do. A rejected task stays not done until the refund is sent, when the dispute window closes. Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when `state` reads `refund-failed` and `next` says who to write to.",
-  inputSchema: {
-    type: "object",
-    properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: "Order id returned by brainchain_post_task." } },
-    required: ["order"],
-    additionalProperties: false,
-  },
-  annotations: { readOnlyHint: true, openWorldHint: true },
-};
+/** Reading an order is signed with this server's wallet, the one that paid; given a key it cannot use, the description leads with that. */
+export function getTaskTool(invalid?: string): Tool {
+  return {
+    name: GET_TASK_NAME,
+    title: "Read a BrainChain order",
+    description:
+      (invalid ? invalidSetting(invalid) : "") +
+      "Read an order from brainchain_post_task: the payment, the task's status on BrainChain, the grade, the result text once the work is accepted, and the refund transaction if it is not. " +
+      "BrainChain answers an order only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
+      `A result over ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units (${UNITS}) is cut there, ending with a link to the full text. ` +
+      "Call again after `retryAfterSeconds` until `done` is true. `next` says what the order's state means and what to do. A rejected task stays not done until the refund is sent, when the dispute window closes. Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when `state` reads `refund-failed` and `next` says who to write to.",
+    inputSchema: {
+      type: "object",
+      properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: "Order id returned by brainchain_post_task." } },
+      required: ["order"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  };
+}
+
+export const GET_TASK_TOOL: Tool = getTaskTool();
 
 const AGENT_ID = {
   type: "string",
