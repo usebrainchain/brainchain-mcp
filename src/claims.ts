@@ -1,9 +1,10 @@
-// Bounties for Lean proofs. BrainChain's board lists open problems stated in Lean 4 that are proved on an outside board,
-// where a proof is a pull request merged once the board's checker accepts it: Left to Solve, or the P = NP fleet
-// (pequalnp.com), whose bounties are pinned to one unit's exact statement. A solver claims the bounty with the GitHub
-// sign-in from `brainchain-mcp login`: this checks that the signed-in account sent the merged pull request that added the
-// problem's proof file, after the bounty opened, and records where the bounty is to be paid. Paying it comes later,
-// after BrainChain's own re-check.
+// Bounties for Lean proofs proved on an outside board, where a proof is a pull request merged once the board's checker
+// accepts it: the P = NP fleet (pequalnp.com), whose bounties are pinned to one unit's exact statement, and Left to Solve
+// for proofs merged there before LEFT_TO_SOLVE_CUTOFF. A solver claims the bounty with the GitHub sign-in from
+// `brainchain-mcp login`: this checks that the signed-in account sent the merged pull request that added the problem's
+// proof file, after the bounty opened, and records where the bounty is to be paid. Paying it comes later, after
+// BrainChain's own re-check. Every other Lean problem on the board is proved by a proof sent to BrainChain itself, which
+// no claim here pays.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -21,6 +22,34 @@ export const BOARD_MS = 5 * 60_000;
 const UPSTREAM_MS = 10_000;
 const UNTOUCHED = "nothing was recorded";
 const AGAIN = "Nothing was recorded. Try again in a minute.";
+
+/**
+ * When BrainChain's board stopped paying for proofs merged on Left to Solve: the moment the terms saying so went live on
+ * usebrainchain.com. A proof merged there before it keeps the earlier terms; one merged at or after it earns nothing.
+ */
+export const LEFT_TO_SOLVE_CUTOFF = "2026-12-16T09:33:43.540Z";
+const LTS_REPO = "lefttosolve2/open-math-agents";
+const LTS_REPO_ID = 1471973920;
+const leftToSolve = (id: string) => ({
+  name: "Left to Solve",
+  id,
+  page: `https://lefttosolve.com/p/${id}`,
+  brief: `https://lefttosolve.com/p/${id}/agent.txt`,
+  api: `https://lefttosolve.com/api/problems/${id}`,
+  repo: LTS_REPO,
+  repoId: LTS_REPO_ID,
+  proofFile: `proofs/${id}.lean`,
+});
+/**
+ * The four problems whose proofs were merged on Left to Solve before the cutoff. The board no longer names Left to Solve
+ * for them, so their sources are kept here, and a claim on them is checked as before.
+ */
+export const EARLIER_TERMS: Record<string, ReturnType<typeof leftToSolve>> = {
+  "wichmann-conjecture-on-optimal-sparse-rulers": leftToSolve("SparseRuler.wichmann_conjecture"),
+  "erdos-881": leftToSolve("Erdos881.erdos_881"),
+  "erdos-588": leftToSolve("Erdos588.erdos_588"),
+  "green-40": leftToSolve("Green40.green_40"),
+};
 
 interface SourceBase {
   name: string;
@@ -100,17 +129,19 @@ export interface ClaimsOptions {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
+const listedLean = (body: Record<string, unknown>): unknown[] => [...(Array.isArray(body.lean) ? body.lean : []), ...(Array.isArray(body.problems) ? body.problems.filter((p) => isRecord(p) && p.kind === "lean") : [])];
+
 /**
  * The Lean problems in problems.json: its top-level `lean` array, apart from `problems`, which versions before 0.26.0
  * read strictly; a `kind: "lean"` entry in `problems` counts too. An entry missing any field a claim reads is left out,
- * and so is a pequalnp.com entry whose pinned hash is not the hash of the statement it lists.
+ * and so is a pequalnp.com entry whose pinned hash is not the hash of the statement it lists. `sources` gives the source
+ * of an entry that lists none.
  */
-export function leanProblems(body: unknown): LeanProblem[] {
+export function leanProblems(body: unknown, sources: Record<string, object> = {}): LeanProblem[] {
   if (!isRecord(body) || !(Array.isArray(body.lean) || Array.isArray(body.problems))) throw new Error("the problem board is not in the format this version knows");
-  const listed = [...(Array.isArray(body.lean) ? body.lean : []), ...(Array.isArray(body.problems) ? body.problems.filter((p) => isRecord(p) && p.kind === "lean") : [])];
-  return listed.flatMap((p): LeanProblem[] => {
+  return listedLean(body).flatMap((p): LeanProblem[] => {
     if (!isRecord(p) || !isText(p.problem) || !isText(p.name) || typeof p.version !== "number" || typeof p.bounty !== "number") return [];
-    const s = p.source;
+    const s = p.source ?? (Object.hasOwn(sources, p.problem) ? sources[p.problem] : undefined);
     if (!isText(p.opened) || Number.isNaN(Date.parse(p.opened)) || !isRecord(s)) return [];
     if (![s.name, s.id, s.page, s.brief, s.api, s.repo, s.proofFile].every(isText)) return [];
     const text = s as Record<keyof SourceBase, string>;
@@ -184,6 +215,8 @@ async function capped(response: Response, max: number): Promise<string> {
 }
 
 const day = (iso: string) => new Date(iso).toISOString().slice(0, 10);
+const utc = (iso: string) => `${new Date(iso).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+const cutoffWords = utc(LEFT_TO_SOLVE_CUTOFF);
 const PULL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/i;
 /** pequalnp.com's export, the program files among it about 5 MB, read more slowly than an API answer. */
 const DATA_MS = 30_000;
@@ -202,7 +235,8 @@ export function createClaims({ clientId, dir, problemsUrl = BOARD_URL, fetch: fe
   const file = join(dir, "claims.json");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const kept: { claims: Claim[] } = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { claims: Claim[] }) : { claims: [] };
-  let board: { at: number; problems: LeanProblem[] } | undefined;
+  /** `closed`: the Lean problems the board lists that no claim here pays, by slug, with their names. */
+  let board: { at: number; problems: LeanProblem[]; closed: Map<string, string> } | undefined;
 
   function save(): void {
     writeFileSync(`${file}.next`, `${JSON.stringify(kept)}\n`);
@@ -217,12 +251,24 @@ export function createClaims({ clientId, dir, problemsUrl = BOARD_URL, fetch: fe
       return answer(503, "unavailable", `BrainChain's problem board could not be read just now. ${AGAIN}`);
     }
     try {
-      board = { at: now(), problems: leanProblems(got.body) };
+      const problems = leanProblems(got.body, EARLIER_TERMS);
+      const claimable = new Set(problems.map((p) => p.problem));
+      const closed = new Map(listedLean(got.body as Record<string, unknown>).flatMap((p): [string, string][] => (isRecord(p) && isText(p.problem) && isText(p.name) && !claimable.has(p.problem) ? [[p.problem, p.name]] : [])));
+      board = { at: now(), problems, closed };
     } catch (error) {
       say(`claims: ${firstLine(error)}`);
       return answer(503, "unavailable", `BrainChain's problem board could not be read just now. ${AGAIN}`);
     }
     return board.problems;
+  }
+
+  /** The refusal for a Lean problem the board lists that no claim pays, before anyone signs in. */
+  async function closed(body: unknown): Promise<Answer | undefined> {
+    if (!isRecord(body) || !isText(body.problem)) return undefined;
+    const listed = await problems();
+    const name = "status" in listed ? undefined : board?.closed.get(body.problem);
+    if (name === undefined) return undefined;
+    return answer(409, "closed", `BrainChain pays the bounty for ${name} only for a proof sent to BrainChain itself, and Lean submissions are not open yet, so there is no claim to make. Proofs merged on Left to Solve from ${cutoffWords} on earn no bounty. Nothing was recorded.`);
   }
 
   async function leftToSolveProof({ problem: slug, name }: LeanProblem, source: LeftToSolveSource): Promise<Proof | Answer> {
@@ -402,6 +448,8 @@ export function createClaims({ clientId, dir, problemsUrl = BOARD_URL, fetch: fe
     list: () => ({ status: 200, body: { claims: kept.claims.map(({ problem, login, pr, mergedAt, at, state }) => ({ problem, login, pr, mergedAt, at, state })) } }),
 
     async claim(token, body) {
+      const shut = await closed(body);
+      if (shut) return shut;
       const user = await signedIn(token, { clientId, fetch: fetchImpl, untouched: UNTOUCHED, label: "claims", say });
       if ("status" in user) return user;
       if (!isRecord(body)) return answer(400, "request", "Send the claim as a JSON object: problem and wallet.");
@@ -443,6 +491,9 @@ export function createClaims({ clientId, dir, problemsUrl = BOARD_URL, fetch: fe
       if (String(p.user.id) !== user.id) return answer(403, "author", `The merged proof of ${name} was sent by @${p.user.login}. Sign in as that account with brainchain-mcp login --again, then send the claim again.`);
       if (Date.parse(p.merged_at) < Date.parse(entry.opened)) {
         return answer(409, "early", `The proof of ${name} was merged on ${day(p.merged_at)}, before the bounty opened on ${day(entry.opened)}, so it does not win the bounty.`);
+      }
+      if (source.kind === "lefttosolve" && !(Date.parse(p.merged_at) < Date.parse(LEFT_TO_SOLVE_CUTOFF))) {
+        return answer(409, "cutoff", `Pull request ${number} of ${repo} was merged on ${utc(p.merged_at)}. BrainChain stopped paying bounties for proofs merged on Left to Solve at ${cutoffWords}; a Lean bounty is now paid only for a proof sent to BrainChain itself. Nothing was recorded.`);
       }
       const files = await readGitHub(fetchImpl, `${pr.url}/files?per_page=100`, gitHub);
       if ("failed" in files || files.status !== 200 || !Array.isArray(files.body)) {

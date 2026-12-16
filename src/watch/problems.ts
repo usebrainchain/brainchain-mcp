@@ -151,9 +151,10 @@ export function boardProblems(body: unknown): Listed[] {
     const claimedAt = iso(claim?.at);
     const claimed = { claimed: claim !== undefined, ...(claimedAt ? { claimedAt } : {}) };
     if (p.kind === "lean") {
-      // A unit of the P = NP fleet is counted from BrainChain's own solvers alone: Left to Solve is never asked about it.
-      if (isRecord(p.source) && p.source.kind === "pequalnp") return [{ slug: p.problem, kind: "lean", ...claimed }];
-      const id = isRecord(p.source) && typeof p.source.id === "string" && SOURCE_ID.test(p.source.id) ? p.source.id : undefined;
+      // Left to Solve is asked only about a problem the board says is proved there. Any other Lean problem, BrainChain's
+      // own or a unit of the P = NP fleet, is counted from BrainChain's own solvers alone.
+      if (!isRecord(p.source) || p.source.kind === "pequalnp") return [{ slug: p.problem, kind: "lean", ...claimed }];
+      const id = typeof p.source.id === "string" && SOURCE_ID.test(p.source.id) ? p.source.id : undefined;
       return id ? [{ slug: p.problem, kind: "lean", id, ...claimed }] : [];
     }
     return isText(p.name) && p.name.length <= 200 ? [{ slug: p.problem, kind: "record", line: `${p.name}. An open problem on BrainChain's problem board`, ...claimed }] : [];

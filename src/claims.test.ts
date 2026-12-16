@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { BOARD_MS, claimsFrom, createClaims, leanProblems } from "./claims.js";
+import { BOARD_MS, claimsFrom, createClaims, EARLIER_TERMS, LEFT_TO_SOLVE_CUTOFF, leanProblems } from "./claims.js";
 import { readBoard } from "./solve.js";
 import { EventLog } from "./watch/events.js";
 import { SERVE_LIMITS, serveEvents, type ServeLimits } from "./watch/serve.js";
@@ -72,9 +72,9 @@ function upstream(world: World) {
       if (world.down === "board") throw new TypeError("fetch failed");
       return Response.json(world.board ?? { board: "BrainChain", open: true, windowDays: 7, problems: [checker], lean: [lean] });
     }
-    if (req.url === API) {
+    if (req.url.startsWith("https://lefttosolve.com/api/problems/")) {
       if (world.down === "theirs") return new Response("upstream", { status: 500 });
-      return Response.json({ id: "Erdos142.erdos_142", solution: "solution" in world ? world.solution : { handle: "prover", polarity: "proof", pr_url: PR, created_at: "2026-12-20T12:00:00Z" } });
+      return Response.json({ id: req.url.split("/").pop(), solution: "solution" in world ? world.solution : { handle: "prover", polarity: "proof", pr_url: PR, created_at: "2026-12-14T12:00:00Z" } });
     }
     const pulls = /^https:\/\/api\.github\.com\/(repos\/[^/]+\/[^/]+|repositories\/\d+)\/pulls\/57(\/files\?per_page=100)?$/.exec(req.url);
     if (pulls) {
@@ -84,7 +84,7 @@ function upstream(world: World) {
       const repo = { [`repos/${REPO}`]: { id: REPO_ID, full_name: REPO }, [`repos/${NEW}`]: { id: REPO_ID, full_name: NEW }, [`repositories/${REPO_ID}`]: { id: REPO_ID, full_name: NEW }, "repos/someone/open-math-agents": { id: 999, full_name: "someone/open-math-agents" } }[at!];
       if (!repo) return Response.json({ message: "Not Found" }, { status: 404 });
       if (files) return Response.json(world.files ?? [{ filename: "README.md" }, { filename: "proofs/Erdos142.erdos_142.lean" }]);
-      return Response.json({ number: 57, html_url: `https://github.com/${repo.full_name}/pull/57`, merged: true, merged_at: "2026-12-20T11:00:00Z", user: { id: 7001, login: "prover" }, base: { repo }, ...world.pull });
+      return Response.json({ number: 57, html_url: `https://github.com/${repo.full_name}/pull/57`, merged: true, merged_at: "2026-12-14T11:00:00Z", user: { id: 7001, login: "prover" }, base: { repo }, ...world.pull });
     }
     return Response.json({ message: "Not Found" }, { status: 404 });
   }) as typeof fetch;
@@ -119,7 +119,7 @@ describe("POST /claims", () => {
     expect(reply).toEqual({
       status: 200,
       body: {
-        claim: { problem: "erdos-142", version: 1, login: "prover", wallet: CHECKSUMMED, pr: PR, mergedAt: "2026-12-20T11:00:00Z", polarity: "proof", at: "2026-12-21T09:00:00.000Z", state: "recorded" },
+        claim: { problem: "erdos-142", version: 1, login: "prover", wallet: CHECKSUMMED, pr: PR, mergedAt: "2026-12-14T11:00:00Z", polarity: "proof", at: "2026-12-21T09:00:00.000Z", state: "recorded" },
         bounty: 100,
         next: `BrainChain re-checks the proof and pays 100 USDC on Base to ${CHECKSUMMED} after the seven-day window.`,
       },
@@ -130,7 +130,7 @@ describe("POST /claims", () => {
     for (const { url, authorization } of asked.filter(({ url }) => url.includes("/pulls/57"))) expect([url, authorization]).toEqual([url, `Bearer ${WATCHER_TOKEN}`]);
     expect(asked.filter(({ authorization }) => authorization === `Bearer ${TOKEN}`).map(({ url }) => url)).toEqual(["https://api.github.com/user"]);
     const list = await (await fetch(`${base}/claims`)).json();
-    expect(list).toEqual({ claims: [{ problem: "erdos-142", login: "prover", pr: PR, mergedAt: "2026-12-20T11:00:00Z", at: "2026-12-21T09:00:00.000Z", state: "recorded" }] });
+    expect(list).toEqual({ claims: [{ problem: "erdos-142", login: "prover", pr: PR, mergedAt: "2026-12-14T11:00:00Z", at: "2026-12-21T09:00:00.000Z", state: "recorded" }] });
     for (const text of [JSON.stringify(list), logged.join("\n")]) for (const secret of [TOKEN, "7001", WALLET, CHECKSUMMED, WATCHER_TOKEN]) expect(text).not.toContain(secret);
   });
 
@@ -215,7 +215,7 @@ describe("POST /claims", () => {
 
 describe("a bounty whose entry names the repository's id", () => {
   const board = { board: "BrainChain", open: true, windowDays: 7, problems: [checker], lean: [{ ...lean, source: { ...lean.source, repoId: REPO_ID } }] };
-  const solved = (pr_url: string) => ({ handle: "prover", polarity: "proof", pr_url, created_at: "2026-12-20T12:00:00Z" });
+  const solved = (pr_url: string) => ({ handle: "prover", polarity: "proof", pr_url, created_at: "2026-12-14T12:00:00Z" });
 
   it("follows GitHub from the old name of a renamed repository, sending the watcher's token to api.github.com alone", async () => {
     const { post, asked } = await serving({ board, renamed: true });
@@ -257,6 +257,75 @@ describe("a bounty whose entry names the repository's id", () => {
     close?.();
     const renamed = await serving({ renamed: true });
     expect((await renamed.post(claim)).body.claim).toMatchObject({ pr: `https://github.com/${NEW}/pull/57` });
+  });
+});
+
+describe("proofs merged on Left to Solve", () => {
+  const merged = (at: string) => ({ pull: { merged_at: at } });
+  const after = new Date(Date.parse(LEFT_TO_SOLVE_CUTOFF) + 60_000).toISOString();
+  const cutoff = "2026-12-16 09:33:43 UTC";
+  // The board as it lists Lean problems now: no outside board for any but pequalnp.com's units.
+  const own = (problem: string, name: string) => {
+    const { source: _source, ...entry } = lean;
+    return { ...entry, problem, name, opened: "2026-11-28T16:34:00.000Z" };
+  };
+  const board = { board: "BrainChain", open: true, windowDays: 7, problems: [checker], lean: [own("erdos-588", "Erdős 588"), own("collatz-conjecture", "Collatz conjecture")] };
+  const theirs = `https://github.com/${NEW}/pull/57`;
+  const solved = { handle: "prover", polarity: "proof", pr_url: theirs, created_at: "2026-12-13T23:30:00Z" };
+
+  it("earn a bounty when merged before the cutoff", async () => {
+    const { post } = await serving(merged(new Date(Date.parse(LEFT_TO_SOLVE_CUTOFF) - 1000).toISOString()));
+    expect((await post(claim)).status).toBe(200);
+  });
+
+  it("earn nothing when merged at the cutoff or after it, and nothing is recorded", async () => {
+    for (const at of [LEFT_TO_SOLVE_CUTOFF, after]) {
+      const { post, file } = await serving(merged(at));
+      expect(await post(claim)).toEqual({
+        status: 409,
+        body: { reason: "cutoff", error: `Pull request 57 of ${REPO} was merged on ${at.slice(0, 19).replace("T", " ")} UTC. BrainChain stopped paying bounties for proofs merged on Left to Solve at ${cutoff}; a Lean bounty is now paid only for a proof sent to BrainChain itself. Nothing was recorded.` },
+      });
+      expect(existsSync(file)).toBe(false);
+      close?.();
+    }
+  });
+
+  it("keep the earlier terms for the four problems the board no longer links to Left to Solve", async () => {
+    const { post, asked, file } = await serving({ board, solution: solved, pull: { merged_at: "2026-12-13T23:23:15Z" }, files: [{ filename: "proofs/Erdos588.erdos_588.lean" }] });
+    const reply = await post({ problem: "erdos-588", wallet: WALLET });
+    expect(reply.status).toBe(200);
+    expect(reply.body.claim).toMatchObject({ problem: "erdos-588", login: "prover", pr: theirs, mergedAt: "2026-12-13T23:23:15Z", polarity: "proof" });
+    expect(asked.map(({ url }) => url)).toContain("https://lefttosolve.com/api/problems/Erdos588.erdos_588");
+    expect(existsSync(file)).toBe(true);
+    close?.();
+    const late = await serving({ board, solution: solved, pull: { merged_at: after }, files: [{ filename: "proofs/Erdos588.erdos_588.lean" }] });
+    expect((await late.post({ problem: "erdos-588", wallet: WALLET })).body.reason).toBe("cutoff");
+    expect(existsSync(late.file)).toBe(false);
+  });
+
+  it("are refused for any other Lean problem before the sign-in is checked, and nothing is recorded", async () => {
+    for (const token of ["gho_unknownunknownunknownunknown00000", TOKEN]) {
+      const { post, asked, file } = await serving({ board });
+      expect(await post({ problem: "collatz-conjecture", wallet: WALLET }, token)).toEqual({
+        status: 409,
+        body: { reason: "closed", error: `BrainChain pays the bounty for Collatz conjecture only for a proof sent to BrainChain itself, and Lean submissions are not open yet, so there is no claim to make. Proofs merged on Left to Solve from ${cutoff} on earn no bounty. Nothing was recorded.` },
+      });
+      expect(asked.map(({ url }) => url)).toEqual([BOARD]);
+      expect(existsSync(file)).toBe(false);
+      close?.();
+    }
+  });
+
+  it("name the problems that can still be claimed", async () => {
+    const { post } = await serving({ board });
+    expect((await post({ problem: "erdos-1", wallet: WALLET })).body.error).toBe("BrainChain's board has no Lean problem named erdos-1. The ones you can claim: erdos-588.");
+  });
+
+  it("are the four the earlier terms name", () => {
+    expect(Object.keys(EARLIER_TERMS).sort()).toEqual(["erdos-588", "erdos-881", "green-40", "wichmann-conjecture-on-optimal-sparse-rulers"]);
+    for (const source of Object.values(EARLIER_TERMS)) expect(source).toMatchObject({ name: "Left to Solve", repo: NEW, repoId: REPO_ID, proofFile: `proofs/${source.id}.lean` });
+    expect(leanProblems(board).map((p) => p.problem)).toEqual([]);
+    expect(leanProblems(board, EARLIER_TERMS).map((p) => [p.problem, p.source.id])).toEqual([["erdos-588", "Erdos588.erdos_588"]]);
   });
 });
 

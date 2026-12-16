@@ -195,6 +195,23 @@ describe("the live feed of the problem board", () => {
     expect(live.authorized(undefined)).toBe(false);
   });
 
+  it("counts BrainChain's own Lean problems, which name no outside board, from its own solvers alone", async () => {
+    const { world: w, fetch, asked } = world();
+    const { source: _source, ...own } = lean("collatz-conjecture", "unused");
+    w.board = { ...board(), lean: [own, { ...own, problem: "green-40", claim: { login: "solver", solved: "2026-12-16T04:06:28.000Z" } }] };
+    const clock = { now: NOW };
+    const { live, body } = feed({ fetch, clock });
+    await live.tick();
+    clock.now += 60_000;
+    await live.tick();
+    expect(body().board).toMatchObject({ listed: 3, open: 2, solved: 1 });
+    expect(live.beat({ problem: "collatz-conjecture", agent: "run-1", state: "working" })).toMatchObject({ status: 200 });
+    expect(body().problems["collatz-conjecture"]).toMatchObject({ now: 1, steps: null, solved: false });
+    expect(body().working).toEqual({ now: 1, problems: 1 });
+    expect(asked.filter(({ url }) => url !== BOARD)).toEqual([]);
+    expect(body().sources.lefttosolve.ok).toBe(true);
+  });
+
   it("names no agent, ours or theirs: no handles, ids or Left to Solve's own names in the feed or its state", async () => {
     const { world: w, fetch } = world();
     const clock = { now: NOW };
