@@ -238,5 +238,29 @@ export async function createdIn(reader: ChainHistory, contract: Address, newest:
   }
 }
 
+/**
+ * Where each token's contract was created, searched for once per token at a time and kept in `known` once found. The
+ * caller hears a failed read, such as the newest block refused by every endpoint, and the next ask searches again.
+ */
+export function createdBlocks(reader: ChainHistory, known: Map<string, bigint>): (address: Address) => Promise<bigint | undefined> {
+  const searching = new Map<string, Promise<bigint | undefined>>();
+  return (address) => {
+    const key = address.toLowerCase();
+    const block = known.get(key);
+    if (block !== undefined) return Promise.resolve(block);
+    let found = searching.get(key);
+    if (!found) {
+      found = reader.getBlockNumber().then((newest) => createdIn(reader, address, newest));
+      searching.set(key, found);
+      const settle = (block?: bigint) => {
+        searching.delete(key);
+        if (block !== undefined) known.set(key, block);
+      };
+      found.then(settle, () => settle());
+    }
+    return found;
+  };
+}
+
 /** Runs a timeline's chain reads against the watcher's own reader, so they share its pace and its count of requests. */
 export const chainTurn = (reader: ChainHistory) => <T>(read: (reader: ChainHistory) => Promise<T>) => read(reader);

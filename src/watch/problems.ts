@@ -519,8 +519,10 @@ export function createProblemsLive({ dir, problemsUrl, beatKey, fetch: fetchImpl
 
     tick,
     start() {
-      void tick();
-      timer = setInterval(() => void tick(), t.detailMs);
+      // A round that throws, as a save to a full disk can, is said and the next round goes on.
+      const round = () => tick().catch((error: unknown) => say(`problems: a round failed (${firstLine(error)}); the next one goes on`));
+      void round();
+      timer = setInterval(round, t.detailMs);
       timer.unref();
     },
     stop() {

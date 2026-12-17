@@ -7,10 +7,10 @@ import { describe, expect, it } from "vitest";
 
 import type { ReadinessBoard } from "../readiness.js";
 import type { SightingsBoard } from "../sightings.js";
-import { ChainError, type History as History } from "../history.js";
+import { ChainError, type ChainHistory, type History as History } from "../history.js";
 import type { MarketCapBoard } from "../marketcap.js";
 import { countsLine, type EventCounts } from "../dataset/counts.js";
-import { custodyFromLog, eventContext, loadWorth, PATIENT_TRIES, patiently, saveWorth, worthOf } from "./context.js";
+import { createdBlocks, custodyFromLog, eventContext, loadWorth, PATIENT_TRIES, patiently, saveWorth, worthOf } from "./context.js";
 import { EventLog, type Found, type WatchEvent } from "./events.js";
 import { Backoff } from "./http.js";
 
@@ -247,5 +247,41 @@ describe("the worth's patience and memory", () => {
     expect(loadWorth(path)).toEqual(kept);
     writeFileSync(path, '{"index": {"key": {"from"');
     expect(loadWorth(path)).toEqual({ index: new Map(), created: new Map() });
+  });
+});
+
+describe("the block a token's contract was created in", () => {
+  it("passes a refused newest block to the caller alone, leaves no rejection unheard and searches again at the next ask", async () => {
+    const unheard: unknown[] = [];
+    const listen = (reason: unknown) => unheard.push(reason);
+    process.on("unhandledRejection", listen);
+    try {
+      let refuse = true;
+      let heads = 0;
+      const reader = {
+        getBlockNumber: async () => {
+          heads++;
+          if (refuse) throw new Backoff("rpc.example.com answered 429; the watcher leaves it alone for a minute.", Date.now() + 60_000);
+          return 1_000n;
+        },
+        getCode: async ({ blockNumber }: { blockNumber: bigint }) => (blockNumber >= 600n ? "0x60" : "0x"),
+      } as unknown as ChainHistory;
+      const known = new Map<string, bigint>();
+      const created = createdBlocks(reader, known);
+      // Two asks while the first is out share its read.
+      const [first, second] = [created(CASHCAT), created(CASHCAT)];
+      await expect(first).rejects.toBeInstanceOf(Backoff);
+      await expect(second).rejects.toBeInstanceOf(Backoff);
+      expect(heads).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unheard).toEqual([]);
+      refuse = false;
+      expect(await created(CASHCAT)).toBe(600n);
+      expect(known.get(CASHCAT.toLowerCase())).toBe(600n);
+      expect(await created(CASHCAT)).toBe(600n);
+      expect(heads).toBe(2);
+    } finally {
+      process.off("unhandledRejection", listen);
+    }
   });
 });

@@ -89,6 +89,28 @@ describe("the pool index", () => {
     expect(index.poolsOf(TOKEN)).toHaveLength(1);
   });
 
+  it("waits out an endpoint that refuses the newest block, saying so once, and fills once it answers", async () => {
+    const said: string[] = [];
+    const index = new PoolIndex(dir(), (line) => said.push(line));
+    const { reader, asked } = chain(INDEX_FROM + 9_999);
+    let refusals = 0;
+    const refusing = {
+      ...reader,
+      getBlockNumber: async () => {
+        // As viem reports a 403 or 429: an error that carries the keyed address it was sent to.
+        if (refusals++ < 3) throw new Error("HTTP request failed. URL: https://rh.example.com/key12345");
+        return reader.getBlockNumber();
+      },
+    } as ChainHistory;
+    const waits: number[] = [];
+    await index.fill(refusing, { gap: 0, sleep: async (ms: number) => void waits.push(ms) });
+    expect(waits).toEqual([1_000, 2_000, 3_000]);
+    expect(asked).toEqual([[INDEX_FROM, INDEX_FROM + 9_999]]);
+    expect(index.ready).toBe(true);
+    expect(said.filter((line) => line.includes("newest block could not be read"))).toHaveLength(1);
+    expect(said.join("\n")).not.toContain("key12345");
+  });
+
   it("opens after a restart with what was saved, and drops what was written after the last checkpoint", async () => {
     const where = dir();
     const first = new PoolIndex(where);

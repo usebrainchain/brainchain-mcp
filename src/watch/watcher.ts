@@ -139,10 +139,12 @@ export class Watcher {
    * context the event first went out with.
    */
   private finish(event: WatchEvent, done: Promise<Record<string, unknown>>, first: Record<string, unknown>): void {
-    const finishing = done.then((context) => {
-      const updated = this.options.log.update(event.id, context);
-      if (updated) this.options.onUpdate?.(updated, first);
-    });
+    const finishing = done
+      .then((context) => {
+        const updated = this.options.log.update(event.id, context);
+        if (updated) this.options.onUpdate?.(updated, first);
+      })
+      .catch((error: unknown) => this.say(`event ${event.id}: its finished context could not be written: ${describe(error)}`));
     this.finishing.add(finishing);
     void finishing.finally(() => this.finishing.delete(finishing));
   }
@@ -157,13 +159,15 @@ export class Watcher {
     while (this.reading < limit && this.queue.length > 0) {
       const event = this.queue.shift()!;
       this.reading++;
-      void this.read(event).finally(() => {
-        this.reading--;
-        this.pump();
-        if (this.queue.length > 0 || this.reading > 0) return;
-        for (const resolve of this.drained) resolve();
-        this.drained.clear();
-      });
+      void this.read(event)
+        .catch((error: unknown) => this.say(`event ${event.id}: it could not be published: ${describe(error)}`))
+        .finally(() => {
+          this.reading--;
+          this.pump();
+          if (this.queue.length > 0 || this.reading > 0) return;
+          for (const resolve of this.drained) resolve();
+          this.drained.clear();
+        });
     }
   }
 
