@@ -19,7 +19,7 @@ import { sightingsReader, tokenSightings } from "../sightings.js";
 import { sponsorFrom, type Sponsor } from "../sponsor.js";
 import { bitGoLists, bitGoMerges, bitGoPullRequests, bitGoReleases } from "./bitgo.js";
 import { chainFirsts, chainKept, chainPoller } from "./chain.js";
-import { chainTurn, createdIn, eventContext, loadWorth, saveWorth, worthOf } from "./context.js";
+import { chainTurn, createdBlocks, eventContext, loadWorth, saveWorth, worthOf } from "./context.js";
 import { CallIndex } from "./calls.js";
 import { Deliveries } from "./deliver.js";
 import { EventLog, type WatchEvent } from "./events.js";
@@ -34,7 +34,7 @@ import { serveEvents } from "./serve.js";
 import { NOTICE_SOURCES, noticePoller } from "./notices.js";
 import { lockStateDir, StateFile } from "./state.js";
 import { coingecko, gate, kucoin, lifi, robinhoodNames, robinhoodPages, robinhoodPairs, type NamesState } from "./venues.js";
-import { Watcher, type Poller } from "./watcher.js";
+import { describe, Watcher, type Poller } from "./watcher.js";
 import { indexedWorth, type EthKept } from "./worth.js";
 
 export const WATCH_USAGE = `Usage: brainchain-mcp watch [--state <dir>] [--serve [host:]<port>] [--print] [--trust-proxy]
@@ -148,6 +148,21 @@ export function githubToken(env: Record<string, string | undefined>): { token: b
   return { token: hasGitHubToken(), ...(problem ? { note: problem.replace("Fix it in this server's environment and restart the server.", "Fix it and restart the watcher.") } : {}) };
 }
 
+/**
+ * The last resort, behind the reads that each catch their own failures. A rejection nobody waited for leaves nothing half
+ * done, so it is logged in one line and the watcher keeps serving. An exception thrown out of the event loop can, so it
+ * stops the watcher, logged the same way. Either line goes through `say`, which keeps a node's address out of the log;
+ * Node's own report would print the error whole, the URL it was sent to included.
+ */
+export function guardProcess(say: (line: string) => void, target: Pick<NodeJS.Process, "on" | "exit"> = process): void {
+  const frames = (error: unknown) => (error instanceof Error ? (error.stack ?? "").split("\n").filter((line) => line.trimStart().startsWith("at ")).slice(0, 4).map((line) => line.trim()).join(" ") : "");
+  target.on("unhandledRejection", (reason: unknown) => say(`A read failed with nothing waiting for it; the watcher goes on. ${describe(reason)} ${frames(reason)}`.trim()));
+  target.on("uncaughtException", (error: unknown) => {
+    say(`Stopping on an error nothing caught: ${describe(error)} ${frames(error)}`.trim());
+    target.exit(1);
+  });
+}
+
 export async function runWatch(argv: readonly string[], env: Record<string, string | undefined>, version: string): Promise<void> {
   const args = watchArgs(argv);
   const dir = expandHome(args.state ?? join(env.BRAINCHAIN_STATE_DIR?.trim() || "~/.brainchain", "watch"));
@@ -156,6 +171,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   const rpc = rpcSetting(env[RPC_SETTING]);
   const redact = redactor(rpc);
   const say = (line: string) => console.error(`${new Date().toISOString()} ${redact(line)}`);
+  guardProcess(say);
 
   const release = lockStateDir(dir);
   const log = new EventLog(dir);
@@ -196,19 +212,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   };
   const lists = bitGoLists(requests);
   // Where each token's contract was created, so the search for its pools starts there and not at the chain's first block.
-  const created = new Map<string, Promise<bigint | undefined>>();
-  const createdBlock = (address: `0x${string}`) => {
-    const key = address.toLowerCase();
-    const known = worthKept.created.get(key);
-    if (known !== undefined) return Promise.resolve(known);
-    if (!created.has(key)) {
-      const found = reader.getBlockNumber().then((newest) => createdIn(reader, address, newest));
-      created.set(key, found);
-      // A failed search is tried again next time; a found block never changes.
-      void found.then((block) => (block === undefined ? created.delete(key) : worthKept.created.set(key, block)));
-    }
-    return created.get(key)!;
-  };
+  const createdBlock = createdBlocks(reader, worthKept.created);
 
   let watchedAt = -1;
   let watched = new Set<string>();
@@ -430,7 +434,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   deliveries.start();
   calls.start();
   problems?.start();
-  if (rpc) void poolIndex.fill(privateReader(fillRequests.fetchFor("pools"), rpc));
+  if (rpc) poolIndex.fill(privateReader(fillRequests.fetchFor("pools"), rpc)).catch((error: unknown) => say(`pool index: the fill stopped and starts again with the watcher: ${describe(error)}`));
   else say("No private RPC is set, so the pool index is not filled and each token's pools are searched for as they are needed.");
 
   const stop = async () => {

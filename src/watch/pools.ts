@@ -252,7 +252,19 @@ export class PoolIndex {
    * endpoint alone. A piece that fails is tried again until it is read; pieces are written in block order.
    */
   async fill(reader: ChainHistory, { piece = PIECE, atOnce = FILL_AT_ONCE, gap = FILL_GAP_MS, sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) } = {}): Promise<void> {
-    const head = Number(await reader.getBlockNumber());
+    // The head is tried again until it is read, as a piece is: an endpoint that refuses, or is out of its quota, holds the
+    // fill back and never stops the watcher.
+    let head = 0;
+    for (let tries = 1; ; tries++) {
+      try {
+        head = Number(await reader.getBlockNumber());
+        break;
+      } catch {
+        // The error itself can carry the endpoint's address, so the log says only that the read keeps failing.
+        if (tries === 1 || tries % 10 === 0) this.say(`pool index: the chain's newest block could not be read (${tries} ${tries === 1 ? "try" : "tries"}); the fill waits and tries again.`);
+        await sleep(Math.min(30_000, 1_000 * tries));
+      }
+    }
     const stop = () => (this.checkpoint.live ? this.checkpoint.live.from - 1 : Math.max(head, this.checkpoint.through));
     const started = Date.now();
     this.filling = { through: this.checkpoint.through, target: stop(), requests: 0, startedAt: new Date(started).toISOString() };
