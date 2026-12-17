@@ -31,10 +31,10 @@ builds take minutes.
                  watcher's GET /pools?after=.
 
 Environment: BRAINCHAIN_WATCH_URL names the watcher whose log, pool index and calls the build reads (default
-https://watch.usebrainchain.com). BRAINCHAIN_WATCH_RPC reads Robinhood Chain from another RPC, such as Chainstack, with
-the public endpoint as the fallback; without it the chain's history is read from the public endpoint alone, which is
-slow. GITHUB_TOKEN, or GITHUB_TOKEN_FILE, dates Trust Wallet's and MetaMask's files with that token's allowance; without
-one a build dates 40 of them. BRAINCHAIN_MAKER_WALLETS adds wallets to follow.`;
+https://watch.usebrainchain.com). BRAINCHAIN_WATCH_RPC reads Robinhood Chain from another RPC, or several separated by
+commas and tried in order, with the public endpoint as the last fallback; without it the chain's history is read from
+the public endpoint alone, which is slow. GITHUB_TOKEN, or GITHUB_TOKEN_FILE, dates Trust Wallet's and MetaMask's files
+with that token's allowance; without one a build dates 40 of them. BRAINCHAIN_MAKER_WALLETS adds wallets to follow.`;
 
 export class DatasetUsageError extends Error {}
 
@@ -62,14 +62,15 @@ export async function runDataset(argv: readonly string[], env: Record<string, st
   const args = datasetArgs(argv);
   const out = expandHome(args.out);
   const watcher = watchUrl(env.BRAINCHAIN_WATCH_URL);
-  const rpc = rpcSetting(env[RPC_SETTING]);
-  const redact = redactor(rpc);
+  const rpcs = rpcSetting(env[RPC_SETTING]);
+  const rpc = rpcs[0];
+  const redact = redactor(rpcs);
   const say = (line: string) => console.error(`${new Date().toISOString()} ${redact(line)}`);
   const { token, note } = githubToken(env);
   if (note) say(note);
   const wallets = [...MARKET_MAKERS, ...configuredMakers(env.BRAINCHAIN_MAKER_WALLETS)];
   const requests = new Requests({
-    allowances: [{ hosts: [new URL(ROBINHOOD_RPC).host], perHour: 4_000 }, ...(rpc ? [{ hosts: [rpc.host], perHour: 60_000 }] : [])],
+    allowances: [{ hosts: [new URL(ROBINHOOD_RPC).host], perHour: 4_000 }, ...rpcs.map((url) => ({ hosts: [url.host], perHour: 60_000 }))],
   });
   const release = lockStateDir(join(out, STATE_DIR), process.pid, undefined, { file: "build.lock", busy: (owner, dir) => `Another build (process ${owner}) is using ${dir}. Wait for it to finish.` });
   try {
@@ -77,8 +78,9 @@ export async function runDataset(argv: readonly string[], env: Record<string, st
       out,
       watcher,
       pools: args.pools ? poolDir(expandHome(args.pools)) : poolWatcher(watcher),
-      reader: chainReader(requests, rpc),
-      ...(rpc ? { scan: privateReader(requests.fetchFor("scan"), rpc), batch: batchedReader(rpc, requests.fetchFor("batch")) } : {}),
+      reader: chainReader(requests, rpcs),
+      // The batched reads go to the first endpoint alone: a batch is not split across endpoints.
+      ...(rpc ? { scan: privateReader(requests.fetchFor("scan"), rpcs), batch: batchedReader(rpc, requests.fetchFor("batch")) } : {}),
       wallets,
       say,
       ...(token ? {} : { listReads: 40 }),

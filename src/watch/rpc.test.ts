@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { PIECES_AT_ONCE, redactor, rpcSetting, splitting } from "./rpc.js";
+import { Requests } from "./http.js";
+import { chainReader, PIECES_AT_ONCE, privateReader, redactor, rpcSetting, splitting } from "./rpc.js";
+import { describe as described } from "./watcher.js";
 
 describe("the RPC setting", () => {
   it("takes https, or http on this machine, since it can hold a key, and never repeats the value", () => {
-    expect(rpcSetting(" https://rh.example.com/key12345 ")!.host).toBe("rh.example.com");
-    expect(rpcSetting("http://127.0.0.1:8545")!.port).toBe("8545");
-    expect(rpcSetting(undefined)).toBeUndefined();
-    for (const value of ["http://rh.example.com/key12345", "ftp://rh.example.com", "rh.example.com/key12345"]) {
+    expect(rpcSetting(" https://rh.example.com/key12345 ").map(({ host }) => host)).toEqual(["rh.example.com"]);
+    expect(rpcSetting("http://127.0.0.1:8545")[0]!.port).toBe("8545");
+    expect(rpcSetting(undefined)).toEqual([]);
+    expect(rpcSetting(" , ")).toEqual([]);
+    for (const value of ["http://rh.example.com/key12345", "ftp://rh.example.com", "rh.example.com/key12345", "https://ok.example.com, http://rh.example.com/key12345"]) {
       const error = (() => {
         try {
           rpcSetting(value);
@@ -19,22 +22,71 @@ describe("the RPC setting", () => {
       expect(error).not.toContain("key12345");
     }
   });
+
+  it("takes several, separated by commas, in order, and drops the public endpoint and repeats, which come last anyway", () => {
+    const urls = rpcSetting("https://robinhood.api.pocket.network, https://rh.example.com/key12345 ,https://rpc.mainnet.chain.robinhood.com,https://robinhood.api.pocket.network");
+    expect(urls.map(({ href }) => href)).toEqual(["https://robinhood.api.pocket.network/", "https://rh.example.com/key12345"]);
+    expect(rpcSetting("https://rpc.mainnet.chain.robinhood.com")).toEqual([]);
+  });
 });
 
 describe("the redactor", () => {
-  it("takes a node's address out of a message in every form, and its key wherever it stands alone", () => {
-    const redact = redactor(new URL("https://user:pa55word99@rh.example.com:8443/abcdef123456?apikey=zz99xx88yy"));
+  it("cuts a node's address down to its host in every form, and takes out its key wherever it stands alone", () => {
+    const redact = redactor([new URL("https://user:pa55word99@rh.example.com:8443/abcdef123456?apikey=zz99xx88yy"), new URL("https://robinhood.api.pocket.network")]);
     for (const [text, expected] of [
-      ["URL: https://rh.example.com:8443/abcdef123456 failed", "URL: the configured RPC failed"],
-      ["at https://user:pa55word99@rh.example.com:8443/abcdef123456?apikey=zz99xx88yy.", "at the configured RPC"],
-      ["rh.example.com answered 429", "the configured RPC answered 429"],
-      ["RH.EXAMPLE.COM/abcdef123456 down", "the configured RPC down"],
-      ['{"url":"rh.example.com"}', '{"url":"the configured RPC"}'],
+      ["URL: https://rh.example.com:8443/abcdef123456 failed", "URL: rh.example.com:8443 failed"],
+      ["at https://user:pa55word99@rh.example.com:8443/abcdef123456?apikey=zz99xx88yy.", "at rh.example.com:8443"],
+      ["rh.example.com answered 429", "rh.example.com answered 429"],
+      ["through rh.example.com, robinhood.api.pocket.network", "through rh.example.com, robinhood.api.pocket.network"],
+      ["RH.EXAMPLE.COM/abcdef123456 down", "rh.example.com down"],
+      ['{"url":"https://rh.example.com/abcdef123456?apikey=zz99xx88yy"}', '{"url":"rh.example.com"}'],
       ["key abcdef123456 or zz99xx88yy or pa55word99 alone", "key [redacted] or [redacted] or [redacted] alone"],
+      ["URL: https://robinhood.api.pocket.network/ and https://rpc.mainnet.chain.robinhood.com/", "URL: robinhood.api.pocket.network and https://rpc.mainnet.chain.robinhood.com/"],
     ])
       expect(redact(text!), text).toBe(expected);
-    expect(redactor()("https://rh.example.com/x")).toBe("https://rh.example.com/x");
+    expect(redactor([])("https://rh.example.com/x")).toBe("https://rh.example.com/x");
   });
+
+  it("leaves nothing of the key in a viem error as the watcher logs it, whole or as one line", async () => {
+    const rpc = new URL("https://rh.example.com/abcdef123456?apikey=zz99xx88yy");
+    const reader = privateReader((async () => new Response("quota spent", { status: 403 })) as typeof fetch, [rpc]);
+    const error = await reader.getBlockNumber().catch((thrown: unknown) => thrown as Error & { url: string });
+    expect(error.message).toContain("abcdef123456");
+    const redact = redactor([rpc]);
+    for (const text of [error.message, String(error.stack), JSON.stringify({ url: error.url }), described(error)]) {
+      expect(redact(text)).not.toMatch(/abcdef123456|zz99xx88yy/);
+    }
+    expect(redact(error.message)).toContain("URL: rh.example.com");
+  });
+});
+
+describe("the chain reader", () => {
+  it("tries each RPC in order, each held back on its own after a refusal, and then the public endpoint", async () => {
+    const hosts: string[] = [];
+    let now = 1_000_000;
+    const answers: Record<string, number> = { "first.example.com": 403, "second.example.com": 429 };
+    const requests = new Requests({
+      clock: () => now,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const host = new URL(String(input)).host;
+        hosts.push(host);
+        const { id } = JSON.parse(init!.body as string) as { id: number };
+        if (answers[host]) return new Response("refused", { status: answers[host] });
+        return Response.json({ jsonrpc: "2.0", id, result: "0x2a" });
+      }) as typeof fetch,
+    });
+    const reader = chainReader(requests, rpcSetting("https://first.example.com/k1, https://second.example.com/k2"));
+    expect(await reader.getBlockNumber()).toBe(42n);
+    // One request each: a refused host is held back, so the transport's own retries never reach it again.
+    expect(hosts).toEqual(["first.example.com", "second.example.com", "rpc.mainnet.chain.robinhood.com"]);
+    expect(Object.keys(requests.waiting())).toEqual(["first.example.com", "second.example.com"]);
+    // Once the first's wait is over it is tried first again, while the second is still held back.
+    hosts.length = 0;
+    delete answers["first.example.com"];
+    now += 61_000;
+    expect(await reader.getBlockNumber({ cacheTime: 0 })).toBe(42n);
+    expect(hosts).toEqual(["first.example.com"]);
+  }, 20_000);
 });
 
 describe("a log search on the private endpoint", () => {
