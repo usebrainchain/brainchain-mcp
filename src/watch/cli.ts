@@ -29,7 +29,7 @@ import { listMerges, listPullRequests, METAMASK, TRUST_WALLET } from "./lists.js
 import { pinnedPost, publicTarget, relayed, webhookUrl, type Relay } from "./net.js";
 import { PoolIndex } from "./pools.js";
 import { beatKeyFrom, createProblemsLive, type ProblemsLive } from "./problems.js";
-import { chainReader, privateReader, redactor, RPC_SETTING, rpcSetting } from "./rpc.js";
+import { chainReader, hostsOf, privateReader, redactor, RPC_SETTING, rpcSetting } from "./rpc.js";
 import { serveEvents } from "./serve.js";
 import { NOTICE_SOURCES, noticePoller } from "./notices.js";
 import { lockStateDir, StateFile } from "./state.js";
@@ -68,9 +68,9 @@ The first run records what is already public as a baseline and reports none of i
 
 Environment: GITHUB_TOKEN, or GITHUB_TOKEN_FILE naming a file that holds it, lets the watcher read GitHub about once a
 minute; without one each GitHub source is read every ten minutes, inside the 60 requests an hour GitHub allows one IP
-address. BRAINCHAIN_WATCH_RPC reads Robinhood Chain from another RPC, with the public endpoint as the fallback.
-BRAINCHAIN_MAKER_WALLETS adds wallets to follow. BRAINCHAIN_DATASET reads the dataset from a directory or another address
-in place of BrainChain's published copy. BRAINCHAIN_WATCH_URL is the address the replies of POST /mcp give for this
+address. BRAINCHAIN_WATCH_RPC reads Robinhood Chain from another RPC, or several separated by commas, tried in order, with
+the public endpoint as the last fallback; only an RPC's host is ever logged. BRAINCHAIN_MAKER_WALLETS adds wallets to
+follow. BRAINCHAIN_DATASET reads the dataset from a directory or another address in place of BrainChain's published copy. BRAINCHAIN_WATCH_URL is the address the replies of POST /mcp give for this
 watcher, such as https://watch.usebrainchain.com behind a proxy. GET /health shows anyone whether each source is reading, and its full
 detail to a request with BRAINCHAIN_WATCH_ADMIN_TOKEN as a Bearer token. BRAINCHAIN_WATCH_DISCORD_RELAY sends Discord
 deliveries through a relay, signed with BRAINCHAIN_WATCH_DISCORD_RELAY_KEY, for an address Discord refuses.
@@ -168,8 +168,9 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   const dir = expandHome(args.state ?? join(env.BRAINCHAIN_STATE_DIR?.trim() || "~/.brainchain", "watch"));
   const wallets = [...MARKET_MAKERS, ...configuredMakers(env.BRAINCHAIN_MAKER_WALLETS)];
   const { token, note } = githubToken(env);
-  const rpc = rpcSetting(env[RPC_SETTING]);
-  const redact = redactor(rpc);
+  const rpcs = rpcSetting(env[RPC_SETTING]);
+  const rpc = rpcs.length > 0;
+  const redact = redactor(rpcs);
   const say = (line: string) => console.error(`${new Date().toISOString()} ${redact(line)}`);
   guardProcess(say);
 
@@ -181,17 +182,17 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
     allowances: [
       { hosts: ["api.github.com"], perHour: token ? ALLOWANCES.githubWithToken : ALLOWANCES.githubWithoutToken },
       { hosts: [new URL(ROBINHOOD_RPC).host], perHour: ALLOWANCES.publicChain },
-      ...(rpc ? [{ hosts: [rpc.host], perHour: ALLOWANCES.privateChain }] : []),
+      ...rpcs.map((url) => ({ hosts: [url.host], perHour: ALLOWANCES.privateChain })),
       ...VENUE_HOSTS.map((host) => ({ hosts: [host], perHour: VENUE_PER_HOUR })),
     ],
   });
   const github = githubEvery(token);
-  const reader = chainReader(requests, rpc);
+  const reader = chainReader(requests, rpcs);
   const kept = chainKept();
   // Every pool on the chain, so a token's pools are a lookup. It is filled from the private endpoint alone, on an allowance
   // of its own so the fill never holds back the polls, and then kept current by the chain poll.
   const poolIndex = new PoolIndex(dir, say);
-  const fillRequests = new Requests({ allowances: rpc ? [{ hosts: [rpc.host], perHour: ALLOWANCES.poolFill }] : [] });
+  const fillRequests = new Requests({ allowances: rpcs.map((url) => ({ hosts: [url.host], perHour: ALLOWANCES.poolFill })) });
   const eth: EthKept = {};
   // Each token's pool index and creation block are kept on disk, so a restart does not search its history again.
   const worthFile = join(dir, "worth.json");
@@ -391,7 +392,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
       ? "GitHub is read with a token: each GitHub source about once a minute, with ETags, so an unchanged answer costs nothing."
       : "No GitHub token is set, so GitHub is read without a key: each GitHub source every 10 minutes, to stay inside the 60 requests an hour GitHub allows one IP address. Set GITHUB_TOKEN or GITHUB_TOKEN_FILE to read it about once a minute.",
   );
-  say(rpc ? `Robinhood Chain is read through the RPC in ${RPC_SETTING}, with the public endpoint as the fallback.` : "Robinhood Chain is read through its public endpoint.");
+  say(rpc ? `Robinhood Chain is read through ${hostsOf(rpcs)} from ${RPC_SETTING}, in that order, with the public endpoint as the fallback.` : "Robinhood Chain is read through its public endpoint.");
   if (relay) say(`Discord deliveries go through the relay at ${relay.url.hostname}.`);
   const pending = pollers.filter(({ name }) => state.source(name).baselined !== true).map(({ name }) => name);
   if (pending.length) say(`Recording the baseline for ${pending.join(", ")}: what is public now is kept and none of it is reported as new.`);
@@ -409,7 +410,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
       startedAt,
       readAt: new Date().toISOString(),
       events: { total: log.size, baseline: log.baselineSize, lastId: log.lastId, published: log.publishedThrough },
-      chain: { block: chain.block ?? null, startBlock: chain.startBlock ?? null, rpc: rpc ? "configured, public endpoint as fallback" : "public endpoint" },
+      chain: { block: chain.block ?? null, startBlock: chain.startBlock ?? null, rpc: rpc ? `${hostsOf(rpcs)}, then the public endpoint` : "public endpoint" },
       pools: poolIndex.status(),
       memoryMb: Math.round(process.memoryUsage().rss / 2 ** 20),
       github: { token, ...(requests.github ? { limit: requests.github.limit, remaining: requests.github.remaining, reset: new Date(requests.github.reset).toISOString() } : {}) },
@@ -434,7 +435,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   deliveries.start();
   calls.start();
   problems?.start();
-  if (rpc) poolIndex.fill(privateReader(fillRequests.fetchFor("pools"), rpc)).catch((error: unknown) => say(`pool index: the fill stopped and starts again with the watcher: ${describe(error)}`));
+  if (rpc) poolIndex.fill(privateReader(fillRequests.fetchFor("pools"), rpcs)).catch((error: unknown) => say(`pool index: the fill stopped and starts again with the watcher: ${describe(error)}`));
   else say("No private RPC is set, so the pool index is not filled and each token's pools are searched for as they are needed.");
 
   const stop = async () => {
