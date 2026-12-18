@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { LEAN_WAIT_MS, literal, MAX_LEAN_BYTES, readBoard, resultOf, runSolve, SolveUsageError, type SolveOptions } from "./solve.js";
+import { MAX_PROOF_BYTES } from "./attempts.js";
+import { LEAN_WAIT_MS, literal, readBoard, resultOf, runSolve, SOLVE_USAGE, SolveUsageError, type SolveOptions } from "./solve.js";
 
 const CHECKS = 'RECORD = 367\nprint("valid set of " + str(len(solution["words"])) + " words; record to beat: " + str(RECORD))\nassert len(solution["words"]) > RECORD, "valid, but not above the record"';
 const BRIEF = `Zero-error code, 7-cycle, length 5.\n\n\`\`\`python checks\n${CHECKS}\n\`\`\``;
@@ -380,8 +381,13 @@ describe("Lean problems", () => {
     expect(closed.lines.at(-1)).toBe("Bounties are not open, so no bounty is paid for this proof.");
   });
 
+  it("holds a paid Lean answer to the limit of a worker's attempt, and says so in its usage", () => {
+    expect(MAX_PROOF_BYTES).toBe(524_288);
+    expect(SOLVE_USAGE).toContain("The file is sent as it is, up to 524,288 bytes.");
+  });
+
   it("refuses before paying a file the check would refuse, and a problem whose proof goes elsewhere", async () => {
-    const big = `${FILE}${"-".repeat(MAX_LEAN_BYTES - FILE.length)}`;
+    const big = `${FILE}${"-".repeat(MAX_PROOF_BYTES - FILE.length)}`;
     const fits = leanWorld({ file: big, reply: leanGraded(true, ACCEPTED) });
     expect(await runSolve(["collatz-conjecture", "Collatz.lean"], fits.solve)).toBe(0);
     for (const [file, why] of [

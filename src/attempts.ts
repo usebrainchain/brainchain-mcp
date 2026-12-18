@@ -31,11 +31,11 @@ import type { BrainChainConfig, Config } from "./config.js";
 import { brief, firstLine, jsonObject, retryAfter, sentence } from "./payments.js";
 import { taskBoardAbi } from "./shipped.js";
 
-/** The most BrainChain takes for a Lean file, sent as an attempt or delivered as a Lean task's result. */
+/** The most BrainChain takes for a Lean file: sent as an attempt, paid for as an answer with solve, or delivered as a Lean task's result. */
 export const MAX_PROOF_BYTES = 524_288;
 /** A Lean task's result is its file, bare or in a ```lean fence, and may run longer. */
 export const MAX_LEAN_RESULT_BYTES = MAX_PROOF_BYTES + 1_024;
-/** The most BrainChain takes for any other result: delivered for a task, or sent for a grade. */
+/** The most BrainChain takes for any other result: delivered for a task, or sent with brainchain_grade. */
 export const MAX_RESULT_BYTES = 100_000;
 /** Attempts close this long before the task's deadline, which leaves time for a check and a delivery. */
 export const CLOSE_SECONDS = 20n * 60n;

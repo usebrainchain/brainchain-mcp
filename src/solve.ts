@@ -2,6 +2,7 @@
 // checker as its checks, so an answer is a paid grade like any other: BrainChain runs the checker on it, the decision
 // is recorded, and an accepted answer is published in the record. A Lean problem's answer is a Lean file, paid as a
 // grade at the Lean price and decided by BrainChain's Lean check, which can take hours.
+import { MAX_PROOF_BYTES } from "./attempts.js";
 import { formatUnits } from "./config.js";
 import type { Desk } from "./tools.js";
 
@@ -18,7 +19,7 @@ Usage:
                                             problem's format, such as {"words": [[0, 2, 0, 2, 0], ...]}.
   brainchain-mcp solve <lean problem> <file.lean>
                                             Send a Lean 4 proof or disproof of the problem's theorem to BrainChain's
-                                            Lean check. The file is sent as it is, up to 524,288 bytes.
+                                            Lean check. The file is sent as it is, up to ${MAX_PROOF_BYTES.toLocaleString("en-US")} bytes.
 
 BrainChain runs the problem's checker on the answer and records the decision. Each answer costs one grade from the
 paying wallet, whatever the verdict: run brainchain-mcp init to create that wallet, and brainchain-mcp wallet to check it.
@@ -209,8 +210,6 @@ async function readFile(path: string, options: SolveOptions): Promise<Uint8Array
   });
 }
 
-/** The most BrainChain's Lean check takes as one file. */
-export const MAX_LEAN_BYTES = 524_288;
 /** The most the desk reads as a grade's body: the file escaped into JSON has to fit. */
 const MAX_GRADE_BODY = 2 * 1024 * 1024;
 /** How long a Lean answer is waited for. A check runs up to half an hour a try, up to six tries, and may wait its turn. */
@@ -291,7 +290,8 @@ async function solveLean(b: Board, row: LeanRow, path: string, options: SolveOpt
     throw new SolveUsageError(`${path} is not UTF-8 text. Send the .lean file itself.`);
   }
   if (file.trim().length === 0) throw new SolveUsageError(`${path} is empty.`);
-  if (bytes.byteLength > MAX_LEAN_BYTES) throw new SolveUsageError(`${path} is ${count(bytes.byteLength)} bytes. BrainChain's Lean check takes at most ${count(MAX_LEAN_BYTES)}.`);
+  // One limit for a Lean file, whether it is sent as a paid answer here or as a worker's attempt.
+  if (bytes.byteLength > MAX_PROOF_BYTES) throw new SolveUsageError(`${path} is ${count(bytes.byteLength)} bytes. BrainChain's Lean check takes at most ${count(MAX_PROOF_BYTES)}.`);
 
   const { desk, origin, wallet, chain, pays } = options.desk();
   log(`${row.name}. Sending ${path} (${count(bytes.byteLength)} bytes) to BrainChain's Lean check, against ${row.decl} at formal-conjectures ${commit.slice(0, 8)}.`);
