@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { getAddress } from "viem";
 import { describe, expect, it } from "vitest";
@@ -11,7 +13,8 @@ import { bondsClosed, type Bonds } from "./bonds.js";
 import { BuilderError } from "./builder.js";
 import { PREMIUMS_TOOL } from "./premiums.js";
 import { SightingsError } from "./sightings.js";
-import { BOND_STATUS_NAME, BOND_TASK_NAME, bondTools, callTool, GET_GRADE_TOOL, GET_TASK_NAME, GET_TASK_TOOL, GRADE_NAME, gradeTool, POST_TASK_NAME, postTaskTool, type Desk } from "./tools.js";
+import type { LeanProofs } from "./attempts.js";
+import { BOND_STATUS_NAME, BOND_TASK_NAME, bondTools, callTool, GET_GRADE_TOOL, GET_TASK_NAME, GET_TASK_TOOL, GRADE_NAME, gradeTool, POST_LEAN_PROOF_NAME, POST_TASK_NAME, postLeanProofTool, postTaskTool, SUBMIT_LEAN_PROOF_NAME, submitLeanProofTool, type Desk } from "./tools.js";
 
 const desk: Desk = {
   post: async (task) => ({ order: "0x01", task }),
@@ -133,6 +136,139 @@ describe("bond tools", () => {
 });
 
 describe("callTool", () => {
+  it("posts a Lean proof as the desk's named job, and refuses a request it cannot send", async () => {
+    const posted: unknown[] = [];
+    const recording: Desk = { ...desk, post: async (task) => (posted.push(task), { order: "0x01" }) };
+    const decl = "RefactorableNumber.zelinsky_refactorable_progression_conjecture";
+    const commit = "9097e2f90e66d2f6244209cb1c07f7120d17ec53";
+    expect((await callTool(recording, POST_LEAN_PROOF_NAME, { decl })).isError).toBe(false);
+    expect((await callTool(recording, POST_LEAN_PROOF_NAME, { decl: ` ${decl} `, commit, kind: "either" })).isError).toBe(false);
+    expect(posted).toEqual([{ job: "Lean proof", decl }, { job: "Lean proof", decl, commit, kind: "either" }]);
+    const refused = [
+      [{ decl: "two words" }, /one Lean name with no spaces/],
+      [{ decl, commit: "9097e2f9" }, /full formal-conjectures commit hash/],
+      [{ decl, kind: "lemma" }, /kind must be "proof", "disproof" or "either"/],
+      [{ decl, title: "t" }, /title/],
+    ] as const;
+    for (const [input, message] of refused) {
+      const result = await callTool(recording, POST_LEAN_PROOF_NAME, input);
+      expect(result.isError).toBe(true);
+      expect((body(result) as { error: string }).error).toMatch(message);
+    }
+    expect(posted).toHaveLength(2);
+    expect(postLeanProofTool("BRAINCHAIN_NETWORK is not a network").description).toMatch(/^Invalid setting: BRAINCHAIN_NETWORK is not a network/);
+  });
+
+  it("says in the Lean post tool and its README row that every staked worker may send proofs and the first the kernel accepts is hired", () => {
+    const { description } = postLeanProofTool(resolveConfig({}).terms);
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    const row = readme.split("\n").find((line) => line.startsWith(`| \`${POST_LEAN_PROOF_NAME}\` |`))!;
+    for (const text of [description!, row]) {
+      expect(text).toContain("While the task is open, every staked outside worker may send proofs, and BrainChain hires the first whose proof the Lean kernel accepts, in the order they were received; it never hires one of its own models.");
+      expect(text).not.toContain("track record");
+    }
+    expect(description).toContain("which is the bounty, and the task runs for 24 hours. It is refunded to the wallet when the check rejects the file, or when no worker is hired or delivers in time.");
+    expect(row).toContain("The price is the bounty and the task runs for 24 hours");
+    expect(row).toContain(`Workers send them with \`${SUBMIT_LEAN_PROOF_NAME}\`.`);
+  });
+
+  it("sends a Lean proof exactly as given, and refuses one it cannot send before anything is signed", async () => {
+    const sent: [bigint, string][] = [];
+    const proofs: LeanProofs = { submit: async (task, text) => (sent.push([task, text]), { attempt: 1 }) };
+    const file = "\n  theorem t : True := trivial\n\n";
+    const result = await callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", proof: file }, undefined, undefined, undefined, undefined, undefined, proofs);
+    expect(result.isError).toBe(false);
+    expect(body(result)).toEqual({ attempt: 1 });
+    // The hashes are taken over the file as sent, so it is never trimmed.
+    expect(sent).toEqual([[12n, file]]);
+    for (const [input, error] of [
+      [{ proof: file }, "task is required."],
+      [{ task: "0", proof: file }, "task must be the task's id on BrainChain, a whole number above zero."],
+      [{ task: "12" }, "proof or file is required: the Lean file's text, or its path on this machine."],
+      [{ task: "12", proof: file, file: "/tmp/Proof.lean" }, "Give proof or file, not both."],
+      [{ task: "12", proof: 5 }, "proof must be a string, not a number."],
+      [{ task: "12", proof: " \n\t" }, "proof is empty."],
+      [{ task: "12", proof: "x".repeat(524_289) }, "proof is 524,289 bytes; the limit is 524,288."],
+      [{ task: "12", proof: "é".repeat(262_145) }, "proof is 524,290 bytes; the limit is 524,288."],
+      [{ task: "12", proof: file, decl: "Erdos1.erdos_1" }, "Unknown field: decl. This tool takes only task, proof, file."],
+    ] as const) {
+      const refused = await callTool(desk, SUBMIT_LEAN_PROOF_NAME, input, undefined, undefined, undefined, undefined, undefined, proofs);
+      expect(refused.isError).toBe(true);
+      expect(body(refused)).toEqual({ error });
+    }
+    const leaked = await callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", proof: `-- ghp_${"a".repeat(36)}\n${file}` }, undefined, undefined, undefined, undefined, undefined, proofs);
+    expect((body(leaked) as { error: string }).error).toMatch(/^proof contains a GitHub token\./);
+    expect(sent).toHaveLength(1);
+    expect(body(await callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", proof: file }))).toEqual({ error: "This server has no Lean proof tool." });
+  });
+
+  it("takes a Lean file of exactly 524,288 bytes, as text or by its path", async () => {
+    const sent: [bigint, string][] = [];
+    const proofs: LeanProofs = { submit: async (task, text) => (sent.push([task, text]), { attempt: 1 }) };
+    const file = "é".repeat(262_144);
+    const path = join(mkdtempSync(join(tmpdir(), "lean-file-")), "Edge.lean");
+    writeFileSync(path, file);
+    for (const input of [{ task: "12", proof: "x".repeat(524_288) }, { task: "12", proof: file }, { task: "12", file: path }]) {
+      expect((await callTool(desk, SUBMIT_LEAN_PROOF_NAME, input, undefined, undefined, undefined, undefined, undefined, proofs)).isError).toBe(false);
+    }
+    expect(sent.map(([, text]) => Buffer.byteLength(text))).toEqual([524_288, 524_288, 524_288]);
+  });
+
+  it("reads a Lean file named by its path byte for byte, and refuses one it cannot send before anything is signed", async () => {
+    const sent: [bigint, string][] = [];
+    const proofs: LeanProofs = { submit: async (task, text) => (sent.push([task, text]), { attempt: 1 }) };
+    const folder = mkdtempSync(join(tmpdir(), "lean-file-"));
+    const write = (name: string, bytes: string | Buffer) => (writeFileSync(join(folder, name), bytes), join(folder, name));
+    const kept = "\uFEFFimport Mathlib\r\ntheorem OMA.solution : True := trivial";
+    const result = await callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", file: write("Proof.lean", kept) }, undefined, undefined, undefined, undefined, undefined, proofs);
+    expect(result.isError).toBe(false);
+    // A byte order mark, CRLF and no final newline all stay: what is signed and sent is the file's bytes.
+    expect(sent).toEqual([[12n, kept]]);
+    expect(Buffer.from(sent[0]![1], "utf8").equals(Buffer.from(kept, "utf8"))).toBe(true);
+    for (const [file, error] of [
+      ["Proof.lean", "file must be an absolute path or start with ~/."],
+      [join(folder, "missing.lean"), `file names ${join(folder, "missing.lean")}, which could not be read (ENOENT).`],
+      [write("big.lean", "x".repeat(524_289)), "file is 524,289 bytes; the limit is 524,288."],
+      [write("latin1.lean", Buffer.from([0x74, 0xe9, 0x0a])), `${join(folder, "latin1.lean")} is not valid UTF-8.`],
+      [write("blank.lean", " \n\t\n"), "file is empty."],
+    ] as const) {
+      const refused = await callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", file }, undefined, undefined, undefined, undefined, undefined, proofs);
+      expect(refused.isError).toBe(true);
+      expect(body(refused)).toEqual({ error });
+    }
+    const leaked = await callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", file: write("leak.lean", `-- ghp_${"a".repeat(36)}\n${kept}`) }, undefined, undefined, undefined, undefined, undefined, proofs);
+    expect((body(leaked) as { error: string }).error).toMatch(/^file contains a GitHub token\./);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("describes the Lean proof tool as the service runs open tasks, in its description and README row alike", () => {
+    const { description, inputSchema } = submitLeanProofTool("0xabc");
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    const row = readme.split("\n").find((line) => line.startsWith(`| \`${SUBMIT_LEAN_PROOF_NAME}\` |`))!;
+    expect(description).toMatch(/^Send a proof for an open Lean task on BrainChain from this server's wallet 0xabc, and deliver it once BrainChain hires the wallet\. /);
+    for (const text of [description!, row]) {
+      for (const fact of [
+        "`npx -y brainchain-worker join`",
+        "The earliest attempt received that the Lean check accepts is hired by rule",
+        "one attempt waiting for a check per minimum stake, up to four",
+        "an hour after its verdict",
+        "24 hours",
+        "Attempts close 20 minutes before the task's deadline.",
+        "so the SHA-256 BrainChain records matches the local file's",
+        "Sending the same file again is safe: BrainChain answers with the same place",
+        "a little ETH",
+        "a pass pays the bounty less BrainChain's 3% fee",
+      ]) {
+        expect(text).toContain(fact);
+      }
+      expect(text).not.toContain("\u2014");
+    }
+    expect(Object.keys(inputSchema.properties!)).toEqual(["task", "proof", "file"]);
+    expect(inputSchema.required).toEqual(["task"]);
+    expect(submitLeanProofTool(undefined, "BRAINCHAIN_PAYER_KEY must be 64 hex characters, with or without 0x.").description).toMatch(/^Invalid setting: BRAINCHAIN_PAYER_KEY must be 64 hex characters, with or without 0x\. Until the operator fixes it, this tool only returns that error\. Send a proof /);
+    expect(readme).toContain(`- \`${SUBMIT_LEAN_PROOF_NAME}\` sends a proof for an open Lean task`);
+  });
+
   it("posts a task", async () => {
     const result = await callTool(desk, POST_TASK_NAME, { title: "t", brief: "b", levels: ["good", "ok"] });
     expect(result.isError).toBe(false);
@@ -385,7 +521,7 @@ describe("post tool and config", () => {
   it("marks every tool that spends as destructive and every free read as read-only", () => {
     const { terms } = resolveConfig({});
     const [bond, status] = bondTools({ maxBond: 10_000_000n }, "0xabc");
-    for (const tool of [postTaskTool(terms), gradeTool(terms), bond]) expect(tool.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+    for (const tool of [postTaskTool(terms), postLeanProofTool(terms), gradeTool(terms), bond, submitLeanProofTool()]) expect(tool.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
     for (const tool of [GET_TASK_TOOL, GET_GRADE_TOOL, PREMIUMS_TOOL, status]) expect(tool.annotations).toEqual({ readOnlyHint: true, openWorldHint: true });
   });
 

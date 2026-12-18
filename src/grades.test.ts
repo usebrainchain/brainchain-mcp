@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resolveConfig } from "./config.js";
 import { createDesk, orderIdOf } from "./payments.js";
-import { callTool, checkGrade, GET_GRADE_NAME, GRADE_NAME, MAX_RESULT_BYTES, type Desk } from "./tools.js";
+import { MAX_RESULT_BYTES } from "./attempts.js";
+import { callTool, checkGrade, GET_GRADE_NAME, GRADE_NAME, type Desk } from "./tools.js";
 
 // Anvil's second default account: a public test key that holds nothing anywhere.
 const signer = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");

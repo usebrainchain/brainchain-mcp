@@ -6,7 +6,7 @@ import { keccak256, parseAbi, RpcRequestError, toBytes } from "viem";
 import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINUTES, type Config } from "./config.js";
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
 import { createLimits, type Hold, type Limits } from "./limits.js";
-import type { Desk, GradeRequest, SittingRequest, TaskRequest } from "./tools.js";
+import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
 
 const BUDGET_REASON = "budget";
 const CANCELLED = "cancelled";
@@ -138,7 +138,7 @@ function until<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
 }
 
 /** Retry-After in seconds, from either form the header takes. */
-function retryAfter(response: Response): number | undefined {
+export function retryAfter(response: Response): number | undefined {
   const header = response.headers.get("retry-after")?.trim();
   if (!header) return undefined;
   const seconds = /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000);
@@ -168,7 +168,7 @@ async function capped(response: Response, limit = BODY_LIMIT): Promise<{ text: s
   }
 }
 
-async function jsonObject(response: Response): Promise<Record<string, unknown> | undefined> {
+export async function jsonObject(response: Response): Promise<Record<string, unknown> | undefined> {
   const value: unknown = await capped(response)
     .then(({ text, cut }) => (cut ? undefined : JSON.parse(text)))
     .catch(() => undefined);
@@ -334,10 +334,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /** An agent that retries a post it gave up waiting on gets the first order back instead of paying twice. */
-  function post(task: TaskRequest, signal?: AbortSignal): Promise<unknown> {
+  function post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal): Promise<unknown> {
     const now = Date.now();
     for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
-    const key = canonicalStringify({ network: config.network, title: task.title, brief: task.brief, levels: task.levels });
+    const key = canonicalStringify("job" in task ? { network: config.network, ...task } : { network: config.network, title: task.title, brief: task.brief, levels: task.levels });
     return once(key, now, () => pay("task", task, signal), "task");
   }
 
@@ -440,7 +440,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * `cancel` is the caller's: once it aborts, nothing more is signed. A payment already signed is followed to its
    * end, since stopping it then could leave it charged with no order to show for it.
    */
-  async function pay(kind: Posted, body: TaskRequest | GradeRequest, cancel?: AbortSignal): Promise<unknown> {
+  async function pay(kind: Posted, body: TaskRequest | LeanProofRequest | GradeRequest, cancel?: AbortSignal): Promise<unknown> {
     const url = route[kind];
     const withdrawn = `The call was cancelled before any payment was signed, so nothing was ${kind === "task" ? "posted" : "graded"}. Nothing was charged.`;
     if (cancel?.aborted) throw new Error(withdrawn);

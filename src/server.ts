@@ -6,6 +6,7 @@ import { CallToolRequestSchema, ErrorCode, ListResourcesRequestSchema, ListTools
 import { createPublicClient, defineChain, formatEther, http, maxUint256, WaitForTransactionReceiptTimeoutError, type PrivateKeyAccount } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
+import { createLeanProofs, type LeanProofs } from "./attempts.js";
 import { bondsClosed, createBonds, type Bonds } from "./bonds.js";
 import { BUILDER_NAME, BUILDER_TOOL, readTokenBuilder } from "./builder.js";
 import { CALL_NAME, CALL_TOOL, CALLS_NAME, CALLS_TOOL } from "./calls.js";
@@ -47,10 +48,14 @@ import {
   invalidSetting,
   LICENCES_NAME,
   LICENCES_TOOL,
+  POST_LEAN_PROOF_NAME,
   POST_TASK_NAME,
+  postLeanProofTool,
   postTaskTool,
   SIT_EXAM_NAME,
   sitExamTool,
+  SUBMIT_LEAN_PROOF_NAME,
+  submitLeanProofTool,
   type Desk,
   type GradeRequest,
   type Readers,
@@ -72,6 +77,7 @@ export const INSTRUCTIONS =
   `To earn a licence for an ERC-8004 agent whose id this wallet holds, read ${EXAM_INFO_NAME}, open a sitting with ${SIT_EXAM_NAME} at the priceUnits it gives, deliver each item once with ${EXAM_SUBMIT_NAME} and read the outcome with ${EXAM_STATUS_NAME}. ` +
   `If a sitting comes back without briefs, call ${SIT_EXAM_NAME} again with the same agentId and class: the same payment is sent again and is not charged twice. ` +
   `${LICENCES_NAME} and ${AGENT_RECORD_NAME} read any agent's licences and record. ` +
+  `A staked worker solves an open Lean task with ${SUBMIT_LEAN_PROOF_NAME}: call it with the task and the Lean file, then again with the same two to follow the attempt and to deliver it once BrainChain hires the wallet. ` +
   `The paying wallet's key is for this server alone. Never read it, print it, write it down or pass it to a command. If a tool here is missing or reports a key problem, stop and tell your operator.`;
 
 const KEY_HELP =
@@ -264,6 +270,8 @@ interface Wiring {
   terms: Terms | string;
   bonds: Bonds;
   bondTools: [Tool, Tool];
+  proofs: LeanProofs;
+  proofTool: Tool;
   gradeTool: Tool;
   getTaskTool: Tool;
   examTools: Tool[];
@@ -283,11 +291,13 @@ function unreadable(problem: string): Wiring {
     terms: problem,
     bonds: { bond: refuse, status: refuse },
     bondTools: bondTools({}, undefined, { invalid: { bond: problem, status: problem } }),
+    proofs: { submit: refuse },
+    proofTool: submitLeanProofTool(undefined, problem),
     gradeTool: gradeTool(problem),
     getTaskTool: getTaskTool(problem),
     examTools: examTools(problem, problem),
     refused: new Map(
-      [POST_TASK_NAME, GET_TASK_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
+      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
     ),
   };
 }
@@ -337,12 +347,12 @@ export function deskFor(env: Record<string, string | undefined>, version: string
   });
   // What the descriptions promise for a setting that cannot be used: a tool the setting stops answers with it
   // and touches nothing else. A setting only payments read stops the tools that pay, and so does a refused
-  // state folder, which could still take a write or hang on one. Reading a bond and delivering an exam item
-  // need the key and no record, and so does reading an order, which only the wallet that paid may do: only a key problem
-  // stops those.
+  // state folder, which could still take a write or hang on one. Reading a bond, delivering an exam item and
+  // sending a Lean proof need the key and no record, and so does reading an order, which only the wallet that paid
+  // may do: only a key problem stops those.
   const refused = new Map<string, string>();
-  if (problem) for (const name of [POST_TASK_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
-  if (keyProblem) for (const name of [GET_TASK_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
+  if (problem) for (const name of [POST_TASK_NAME, POST_LEAN_PROOF_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
+  if (keyProblem) for (const name of [GET_TASK_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
   // With no wallet at all, and BrainChain's own desk, a GitHub sign-in grades through the free checks. A server with a wallet always pays from it.
   let free: Wiring["free"];
   let signIn: string | undefined;
@@ -379,6 +389,8 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     examTools: examTools(terms, keyProblem),
     bonds: createBonds({ config, signer: payer, limits }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
+    proofs: createLeanProofs({ config, signer: payer, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
+    proofTool: submitLeanProofTool(account?.address, keyProblem),
     refused,
   };
 }
@@ -447,7 +459,7 @@ export interface Wired {
  * watcher that serves the hosted endpoint has set its own.
  */
 export function wire(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}, hosted = false): Wired {
-  const { desk, free, terms, bonds, bondTools: bondToolList, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, examTools: examToolList, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
+  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, examTools: examToolList, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
   const problem = typeof terms === "string" ? terms : terms.problem;
   const log = options.log ?? console.error;
   if (problem) log(`brainchain-mcp has an invalid setting: ${problem}`);
@@ -495,6 +507,8 @@ export function wire(env: Record<string, string | undefined>, version: string, o
   const leadWatch = (tool: Tool): Tool => (watchProblem ? { ...tool, description: invalidSetting(watchProblem) + tool.description } : tool);
   const tools = [
     postTaskTool(terms),
+    postLeanProofTool(terms),
+    proofTool,
     getTaskToolDef,
     gradeToolDef,
     GET_GRADE_TOOL,
@@ -517,7 +531,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
   ];
   // Only brainchain_grade takes free checks. brainchain_call records each call under the wallet that paid, so it needs this server's own.
   const gradeDesk = free ? { ...desk, grade: free } : desk;
-  const call = (name: string, args: unknown, signal?: AbortSignal) => callTool(name === GRADE_NAME ? gradeDesk : desk, name, args, undefined, bonds, refused, readers, signal);
+  const call = (name: string, args: unknown, signal?: AbortSignal) => callTool(name === GRADE_NAME ? gradeDesk : desk, name, args, undefined, bonds, refused, readers, signal, proofs);
   return { tools, call, watcher: watchProblem ? undefined : watcher };
 }
 

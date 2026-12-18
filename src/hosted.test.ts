@@ -114,7 +114,7 @@ describe("the hosted BrainChain MCP at /mcp", () => {
   it("refuses the tools that pay or sign", async () => {
     const { connect, desk } = await serving();
     const client = await connect();
-    for (const name of ["brainchain_grade", "brainchain_post_task", "brainchain_call", "brainchain_sit_exam", "brainchain_exam_submit", "brainchain_bond_status"]) {
+    for (const name of ["brainchain_grade", "brainchain_post_task", "brainchain_call", "brainchain_sit_exam", "brainchain_exam_submit", "brainchain_bond_status", "brainchain_submit_lean_proof"]) {
       const result = await client.callTool({ name, arguments: { brief: "b", result: "r" } });
       expect(result.isError).toBe(true);
       expect(text(result)).toContain("need the local package");
