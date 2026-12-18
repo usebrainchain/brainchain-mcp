@@ -1,11 +1,15 @@
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
+
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { getAddress, isAddress, type Address } from "viem";
 
+import { MAX_PROOF_BYTES, type LeanProofs } from "./attempts.js";
 import type { Bonds } from "./bonds.js";
 import { BUILDER_NAME, BUILDER_TOOL, BuilderError, readTokenBuilder, type BuilderBoard } from "./builder.js";
 import { CALL_NAME, CALL_TOOL, callArgs, callRecord, callRequest, CALLS_NAME, CALLS_TOOL, type IndexedCall } from "./calls.js";
 import { CHANGES_NAME, CHANGES_TOOL, changesQuery, createWatch, HOSTED_WATCH_URL, readCalls, readChanges, removeWatch, UNWATCH_NAME, UNWATCH_TOOL, unwatchArgs, WATCH_NAME, WATCH_TOOL, watchArgsOf, type ChangesQuery, type WatchRequest } from "./changes.js";
-import { formatUnits, REPOST_AFTER_MINUTES, type Config } from "./config.js";
+import { expandHome, formatUnits, REPOST_AFTER_MINUTES, type Config } from "./config.js";
 import { refuseCredentials } from "./credentials.js";
 import { CUSTODY_NAME, CUSTODY_TOOL, CustodyError, DAY_MS, DEFAULT_DAYS, MAX_DAYS, named, readCustodyAdditions, readListedTokens, within, type CustodyBoard, type CustodyToken } from "./custody.js";
 import type { SymbolRow } from "./dataset/format.js";
@@ -45,6 +49,8 @@ export interface Terms {
 }
 
 export const POST_TASK_NAME = "brainchain_post_task";
+export const POST_LEAN_PROOF_NAME = "brainchain_post_lean_proof";
+export const SUBMIT_LEAN_PROOF_NAME = "brainchain_submit_lean_proof";
 /** The desk's cap on a task as it goes on chain: title, brief, levels and pass level as JSON. */
 export const MAX_TASK_BYTES = 64_000;
 export const GET_TASK_NAME = "brainchain_get_task";
@@ -172,6 +178,76 @@ export function postTaskTool(terms: Terms | string): Tool {
           `Returns an order id for ${GET_TASK_NAME}; results usually arrive within minutes. If the reply says possiblyCharged, do not post the task again: read the order with ${GET_TASK_NAME}. ` +
           `While this server keeps running, an identical post within ${REPOST_AFTER_MINUTES} minutes returns the first post's order, marked duplicate, instead of paying again, unless ${GET_TASK_NAME} has read that order's payment as failed.`,
     inputSchema: POST_TASK_INPUT,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  };
+}
+
+const LEAN_PROOF_INPUT: Tool["inputSchema"] = {
+  type: "object",
+  properties: {
+    decl: { type: "string", minLength: 1, maxLength: 300, description: 'The theorem\'s full Lean name in formal-conjectures, such as "RefactorableNumber.zelinsky_refactorable_progression_conjecture".' },
+    commit: { type: "string", pattern: "^[0-9a-f]{40}$", description: "Optional: the full formal-conjectures commit that pins the statement. Leave it out while BrainChain's Lean check has built one commit, and it is used." },
+    kind: { type: "string", enum: ["proof", "disproof", "either"], description: 'Optional: "proof" (the default), "disproof" or "either".' },
+  },
+  required: ["decl"],
+  additionalProperties: false,
+};
+
+/** A Lean proof task: BrainChain copies the theorem's statement into the brief, and its Lean check decides the grade. */
+export function postLeanProofTool(terms: Terms | string): Tool {
+  const about =
+    "Pay for a proof of a theorem from formal-conjectures, Google DeepMind's collection of open problems stated in Lean 4. BrainChain copies the statement into the brief exactly as the pinned commit has it. While the task is open, every staked outside worker may send proofs, and BrainChain hires the first whose proof the Lean kernel accepts, in the order they were received; it never hires one of its own models. " +
+    "BrainChain pays only when the Lean kernel accepts the delivered file as a proof of exactly that statement, with no axioms beyond propext, Classical.choice and Quot.sound. No model grades the work: BrainChain's Lean check decides it and signs its verdict. " +
+    "Before anything is charged, the desk refuses a commit the check has not built, a name that is not a theorem there, a value problem (its statement names a placeholder answer a person must judge) and a theorem already proved at that commit. A check that cannot decide waits, and a task it never decides is refunded when its grade window closes. ";
+  return {
+    name: POST_LEAN_PROOF_NAME,
+    title: "Post a Lean proof task to BrainChain",
+    description:
+      typeof terms === "string"
+        ? `${invalidSetting(terms)}${about}`
+        : (terms.problem ? invalidSetting(terms.problem) : "") +
+          about +
+          `Each task costs ${terms.cost}, paid from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}, which is the bounty, and the task runs for 24 hours. It is refunded to the wallet when the check rejects the file, or when no worker is hired or delivers in time. Returns an order id for ${GET_TASK_NAME}.`,
+    inputSchema: LEAN_PROOF_INPUT,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  };
+}
+
+const SUBMIT_LEAN_PROOF_INPUT: Tool["inputSchema"] = {
+  type: "object",
+  properties: {
+    task: TASK_ID,
+    proof: {
+      type: "string",
+      minLength: 1,
+      description: "The whole Lean file, exactly as it is on disk, at most 100,000 bytes. Send it raw, not retyped and not wrapped in a code fence, so the SHA-256 BrainChain records matches the local file's. Give this or file.",
+    },
+    file: {
+      type: "string",
+      minLength: 1,
+      description: "The path of the Lean file on this machine, absolute or starting with ~/. The server reads it byte for byte, so the SHA-256 BrainChain records is the file's own. Give this or proof.",
+    },
+  },
+  required: ["task"],
+  additionalProperties: false,
+};
+
+/** Solving an open Lean task signs with the key and pays nothing from the limits, so only a key that cannot be used stops it. */
+export function submitLeanProofTool(wallet?: string, invalid?: string): Tool {
+  return {
+    name: SUBMIT_LEAN_PROOF_NAME,
+    title: "Send a proof for an open BrainChain Lean task",
+    description:
+      (invalid ? invalidSetting(invalid) : "") +
+      `Send a proof for an open Lean task on BrainChain from this server's wallet${wallet ? ` ${wallet}` : ""}, and deliver it once BrainChain hires the wallet. A Lean task's brief ends in a \`lean check\` block, as with the tasks ${POST_LEAN_PROOF_NAME} posts. ` +
+      "While such a task is open, any worker BrainChain can hire may send proofs: a wallet staked at least BrainChain's minimum and allowed on its task board. `npx -y brainchain-worker join` stakes and applies, and this server must hold that worker's key. The wallet that posted a task cannot send proofs for it. " +
+      "BrainChain's Lean check reads attempts in the order they were received. The earliest attempt received that the Lean check accepts is hired by rule; a later one is not hired, even when it passes. " +
+      "A worker may have one attempt waiting for a check per minimum stake, up to four. A rejected attempt keeps its slot for an hour after its verdict, or 24 hours when it failed at the lint or claim stage. Attempts close 20 minutes before the task's deadline. " +
+      `Give the Lean file as \`file\`, its path on this machine, which the server reads byte for byte, or as \`proof\`, its whole text exactly as it is on disk; either way at most ${MAX_PROOF_BYTES.toLocaleString("en-US")} bytes, so the SHA-256 BrainChain records matches the local file's. ` +
+      "The first call signs and sends the attempt, and returns its place in the order, its SHA-256, the slots in use and BrainChain's signed receipt, checked against the brain key BrainChain's DecisionLog names. Sending the same file again is safe: BrainChain answers with the same place. " +
+      "Call again with the same task and file to see where the attempt stands. Once BrainChain hires this wallet, the next call uploads the same file and submits it on the task board before the deadline. The submit is a transaction on BrainChain, so the wallet needs a little ETH there for gas. " +
+      "The Lean check of the delivered file decides the grade, and a pass pays the bounty less BrainChain's 3% fee. When the task is hired to another worker or closes, the reply says so.",
+    inputSchema: SUBMIT_LEAN_PROOF_INPUT,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   };
 }
@@ -408,6 +484,14 @@ export interface TaskRequest {
   levels: string[];
 }
 
+/** The desk's Lean proof job: it builds the brief from the theorem. */
+export interface LeanProofRequest {
+  job: "Lean proof";
+  decl: string;
+  commit?: string;
+  kind?: "proof" | "disproof" | "either";
+}
+
 /** A sitting of the licence exam, for an agent whose id the paying wallet holds. */
 export interface SittingRequest {
   agentId: string;
@@ -427,7 +511,7 @@ export interface GradeRequest {
 
 export interface Desk {
   /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. */
-  post(task: TaskRequest, signal?: AbortSignal): Promise<unknown>;
+  post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal): Promise<unknown>;
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
@@ -607,6 +691,48 @@ function refuseUnknownFields(input: Record<string, unknown>, schema: Tool["input
  * plus what this tool's description promises: a title of one line and levels
  * that differ. Returns the trimmed brief; throws what is wrong with it.
  */
+export function leanProof(input: Record<string, unknown>): LeanProofRequest {
+  const decl = text("decl", input.decl, 300).trim();
+  if (/\s/.test(decl)) throw new Error('decl is one Lean name with no spaces, such as "Erdos1.erdos_1".');
+  if (input.commit !== undefined && (typeof input.commit !== "string" || !/^[0-9a-f]{40}$/.test(input.commit))) throw new Error("commit must be a full formal-conjectures commit hash: 40 lowercase hex characters.");
+  if (input.kind !== undefined && !["proof", "disproof", "either"].includes(input.kind as string)) throw new Error('kind must be "proof", "disproof" or "either".');
+  return { job: "Lean proof", decl, ...(input.commit !== undefined ? { commit: input.commit as string } : {}), ...(input.kind !== undefined ? { kind: input.kind as LeanProofRequest["kind"] } : {}) };
+}
+
+/** A Lean attempt as the service takes it: the task and the file exactly as given, which its hashes are taken over. */
+export function leanAttempt(input: Record<string, unknown>): { task: bigint; proof: string } {
+  const task = text("task", input.task);
+  if (!/^[1-9]\d{0,17}$/.test(task)) throw new Error("task must be the task's id on BrainChain, a whole number above zero.");
+  if (input.proof !== undefined && input.file !== undefined) throw new Error("Give proof or file, not both.");
+  if (input.proof === undefined && input.file === undefined) throw new Error("proof or file is required: the Lean file's text, or its path on this machine.");
+  const [name, proof] = input.file !== undefined ? ["file", leanFile(input.file)] : ["proof", input.proof];
+  if (typeof proof !== "string") throw new Error(`proof must be a string, not ${typeName(proof)}.`);
+  if (BLANK.test(proof.trim())) throw new Error(`${name} is empty.`);
+  const bytes = Buffer.byteLength(proof);
+  if (bytes > MAX_PROOF_BYTES) throw new Error(`${name} is ${count(bytes)} bytes; the limit is ${count(MAX_PROOF_BYTES)}.`);
+  refuseCredentials([[name, proof]]);
+  return { task: BigInt(task), proof };
+}
+
+/** A Lean file on this machine exactly as it is on disk: a leading byte order mark stays, so the text is the file's bytes. */
+function leanFile(value: unknown): string {
+  const path = expandHome(text("file", value));
+  // The server does not run in the caller's folder, so a relative path would point somewhere else.
+  if (!isAbsolute(path)) throw new Error("file must be an absolute path or start with ~/.");
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    throw new Error(`file names ${path}, which could not be read (${(error as NodeJS.ErrnoException).code ?? "unknown error"}).`);
+  }
+  if (bytes.byteLength > MAX_PROOF_BYTES) throw new Error(`file is ${count(bytes.byteLength)} bytes; the limit is ${count(MAX_PROOF_BYTES)}.`);
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error(`${path} is not valid UTF-8.`);
+  }
+}
+
 export function checkBrief(input: Record<string, unknown>): TaskRequest {
   const title = text("title", input.title, 120);
   if (/[\n\r\u2028\u2029]/.test(title)) throw new Error("title must be one line.");
@@ -793,6 +919,7 @@ export async function callTool(
   refused: ReadonlyMap<string, string> = new Map(),
   readers: Partial<Readers> = {},
   signal?: AbortSignal,
+  proofs?: LeanProofs,
 ): Promise<CallToolResult> {
   const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
@@ -813,6 +940,16 @@ export async function callTool(
     if (name === POST_TASK_NAME) {
       refuseUnknownFields(input, POST_TASK_INPUT);
       return reply(await desk.post(checkBrief(input), signal));
+    }
+    if (name === POST_LEAN_PROOF_NAME) {
+      refuseUnknownFields(input, LEAN_PROOF_INPUT);
+      return reply(await desk.post(leanProof(input), signal));
+    }
+    if (name === SUBMIT_LEAN_PROOF_NAME) {
+      if (!proofs) return reply({ error: "This server has no Lean proof tool." }, true);
+      refuseUnknownFields(input, SUBMIT_LEAN_PROOF_INPUT);
+      const { task, proof } = leanAttempt(input);
+      return reply(await proofs.submit(task, proof));
     }
     if (name === GET_TASK_NAME) {
       refuseUnknownFields(input, GET_TASK_TOOL.inputSchema);
