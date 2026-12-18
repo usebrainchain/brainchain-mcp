@@ -6,7 +6,23 @@ import { decodeFunctionData, encodeErrorResult, encodeFunctionData, encodeFuncti
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
 
-import { attemptMessage, checkReceipt, createLeanProofs, createProofChain, proofOf, proofSha256, receiptMessage, resultMessage, workerId, type AttemptView, type BoardTask, type ProofChain } from "./attempts.js";
+import {
+  attemptMessage,
+  checkReceipt,
+  createLeanProofs,
+  createProofChain,
+  MAX_LEAN_RESULT_BYTES,
+  MAX_PROOF_BYTES,
+  MAX_RESULT_BYTES,
+  proofOf,
+  proofSha256,
+  receiptMessage,
+  resultMessage,
+  workerId,
+  type AttemptView,
+  type BoardTask,
+  type ProofChain,
+} from "./attempts.js";
 import { resolveConfig } from "./config.js";
 import { taskBoardAbi } from "./shipped.js";
 
@@ -90,6 +106,8 @@ function setup(chain: ProofChain, svc = service(), now = NOW * 1000) {
 }
 
 const HIRED_HERE = { status: 2, model: workerId(account.address) };
+/** A Lean file of `file` bytes as BrainChain reads it, in a fence whose opening line is padded to make `total` bytes in all. */
+const fenced = (total: number, file = MAX_PROOF_BYTES) => `\`\`\`lean${" ".repeat(total - file - 11)}\n${"a".repeat(file - 1)}\n\`\`\``;
 
 describe("the signed messages", () => {
   it("are byte for byte what release 17's brain and brainchain-worker sign", () => {
@@ -247,7 +265,7 @@ describe("brainchain_submit_lean_proof on an open Lean task", () => {
       [answer(() => json({ error: `${me} posted task 12 and cannot send attempts for it.` }, 403)), `BrainChain refused the attempt: ${me} posted task 12 and cannot send attempts for it.`],
       [answer(() => json({ error: "Task 12 takes no more attempts: too little time is left before its deadline for a check and a delivery." }, 409)), "BrainChain refused the attempt: Task 12 takes no more attempts: too little time is left before its deadline for a check and a delivery."],
       [answer(() => json({ error: "This file was already sent for task 12." }, 409)), "BrainChain refused the attempt: This file was already sent for task 12."],
-      [answer(() => json({ error: "The file is 100001 bytes; at most 100000 are accepted." }, 413)), "BrainChain refused the attempt: The file is 100001 bytes; at most 100000 are accepted."],
+      [answer(() => json({ error: "The file is 524289 bytes; at most 524288 are accepted." }, 413)), "BrainChain refused the attempt: The file is 524289 bytes; at most 524288 are accepted."],
       [answer(() => json({ error: "The signature could not be read." }, 400)), "BrainChain refused the attempt: The signature could not be read."],
       [answer(() => json({ error: "Not found." }, 404)), `BrainChain's service at ${DESK} takes no open Lean attempts right now, so nothing was sent. Until it does, BrainChain hires for Lean tasks as it does for any other task.`],
     ] as const) {
@@ -305,6 +323,42 @@ describe("brainchain_submit_lean_proof once the task is hired", () => {
       done: true,
       next: "The result is on the board. BrainChain's Lean check of the delivered file decides the grade, and a pass pays the bounty less BrainChain's 3% fee. Calling this tool again reads where the task stands.",
     });
+  });
+
+  it("delivers a Lean file of up to 524,288 bytes, or 525,312 with the fence around it, for the attempt BrainChain hired", async () => {
+    for (const text of ["é".repeat(MAX_PROOF_BYTES / 2), fenced(MAX_LEAN_RESULT_BYTES)]) {
+      const chain = fakeChain(HIRED_HERE);
+      const svc = service({ attempts: [view({ state: "accepted", sha256: proofSha256(text) })] });
+      expect(await setup(chain, svc).submit(12n, text)).toMatchObject({ delivered: true });
+      expect(svc.asked[1]!.body!.text).toBe(text);
+    }
+  });
+
+  it("refuses a Lean task's result one byte over either Lean limit before anything is uploaded", async () => {
+    for (const [text, error] of [
+      ["a".repeat(MAX_PROOF_BYTES + 1), "A Lean task's file may be at most 524,288 bytes, and this one is 524,289. Nothing was uploaded or submitted."],
+      [fenced(MAX_LEAN_RESULT_BYTES + 1), "A Lean task's result may be at most 525,312 bytes, and this text is 525,313. Nothing was uploaded or submitted."],
+    ] as const) {
+      const chain = fakeChain(HIRED_HERE);
+      const svc = service({ attempts: [view({ state: "accepted", sha256: proofSha256(text) })] });
+      await expect(setup(chain, svc).submit(12n, text)).rejects.toThrow(error);
+      expect(svc.asked.map(({ method }) => method)).toEqual(["GET"]);
+      expect(chain.sign).not.toHaveBeenCalled();
+    }
+  });
+
+  it("holds a hired task BrainChain took no attempts for to 100,000 bytes, and leaves it to BrainChain without the list", async () => {
+    const edge = fakeChain(HIRED_HERE);
+    expect(await setup(edge).submit(12n, "x".repeat(MAX_RESULT_BYTES))).toMatchObject({ delivered: true });
+    const over = fakeChain(HIRED_HERE);
+    const svc = service();
+    await expect(setup(over, svc).submit(12n, "é".repeat(MAX_RESULT_BYTES / 2 + 1))).rejects.toThrow(
+      "BrainChain took no attempts for task 12, so it is not a Lean task. A result for a task that is not a Lean task may be at most 100,000 bytes, and this file is 100,002. Nothing was uploaded or submitted.",
+    );
+    expect(svc.asked.map(({ method }) => method)).toEqual(["GET"]);
+    expect(over.sign).not.toHaveBeenCalled();
+    const unlisted = fakeChain(HIRED_HERE);
+    expect(await setup(unlisted, service({ list: () => json({ error: "Not found." }, 404) })).submit(12n, "x".repeat(MAX_RESULT_BYTES + 1))).toMatchObject({ delivered: true });
   });
 
   it("delivers when the attempts cannot be read, since the hire is on the board", async () => {
