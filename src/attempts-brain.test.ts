@@ -1,19 +1,31 @@
-// brainchain_submit_lean_proof against the brain's own code. The block marked below is copied verbatim from
-// the brain BrainChain runs on mainnet (release 17): the two messages, the lines that read the text, hash it and
-// recover the worker from its signature, the receipt it answers with, proofOf and sha256. A change on either side that would make the live brain refuse
-// the tool's attempt, or the tool refuse the brain's receipt, fails here.
+// brainchain_submit_lean_proof against the brain's own code. The blocks marked below are copied verbatim from
+// the brain BrainChain runs on mainnet (release 19): the two messages, the lines that read the text, hash it and
+// recover the worker from its signature, the receipt it answers with, proofOf and sha256; then the sizes a delivered
+// result may have. A change on either side that would make the live brain refuse the tool's attempt or delivery, or
+// the tool refuse what the brain takes, fails here.
 import { createHash } from "node:crypto";
 
 import { keccak256, recoverMessageAddress, toBytes, type Address, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 
-import { attemptMessage as toolAttemptMessage, createLeanProofs, proofSha256, receiptMessage as toolReceiptMessage, type ProofChain } from "./attempts.js";
+import {
+  attemptMessage as toolAttemptMessage,
+  createLeanProofs,
+  MAX_LEAN_RESULT_BYTES as TOOL_MAX_LEAN_RESULT_BYTES,
+  MAX_PROOF_BYTES as TOOL_MAX_PROOF_BYTES,
+  MAX_RESULT_BYTES as TOOL_MAX_RESULT_BYTES,
+  proofSha256,
+  receiptMessage as toolReceiptMessage,
+  workerId,
+  type ProofChain,
+} from "./attempts.js";
+import { leanAttempt } from "./tools.js";
 
-// ---- verbatim from the release 17 brain ----------------------------------------------------------------------------
+// ---- verbatim from the release 19 brain ----------------------------------------------------------------------------
 const sha256 = (text: string): string => createHash("sha256").update(text, "utf8").digest("hex");
 
-const MAX_PROOF_BYTES = 100_000;
+const MAX_PROOF_BYTES = 524_288;
 const WHOLE_FENCE = /^```(?:lean4?)?[^\S\n]*\n([\s\S]*?)\n?```$/i;
 
 /** The Lean file a result delivers: the result itself, or the one ```lean fence it consists of. */
@@ -44,6 +56,27 @@ function receiptMessage(chainId: bigint, board: Address, a: Pick<Attempt, "task"
   return `BrainChain lean attempt receipt v1\nchain ${chainId}\nboard ${board.toLowerCase()}\ntask ${a.task}\nattempt ${a.seq}\nsolver ${a.solver}\nsha256 ${a.sha256}\nreceived ${a.receivedAt}`;
 }
 // ---- end of the verbatim copy -------------------------------------------------------------------------------------
+
+// ---- verbatim from the release 19 brain: results.ts ------------------------------------------------------------------
+/** Most bytes of text one result may carry. */
+const MAX_RESULT_BYTES = 100_000;
+/** A Lean task's result is its file, bare or in a ```lean fence, and may run longer. */
+const MAX_LEAN_RESULT_BYTES = MAX_PROOF_BYTES + 1_024;
+// ---- end of the verbatim copy -------------------------------------------------------------------------------------
+
+/**
+ * Whether the brain, with its Lean check on, takes a result for a task and goes on to grade it: the two size checks of
+ * its /results upload, then the one its loop makes on a Lean task's delivery before it asks the check, in its own words.
+ */
+function brainDelivers(text: string, lean: boolean): boolean {
+  const bytes = toBytes(text);
+  if (bytes.byteLength > MAX_LEAN_RESULT_BYTES) return false;
+  if (bytes.byteLength > MAX_RESULT_BYTES && !lean) return false;
+  if (!lean) return true;
+  const proof = proofOf(text);
+  const size = Buffer.byteLength(proof, "utf8");
+  return !(size === 0 || size > MAX_PROOF_BYTES);
+}
 
 /** The brain's submit() for one attempt, its checks in its own words, with a fixed clock and every worker hireable. */
 async function brainTakes(options: { chainId: bigint; board: Address; sign: (message: string) => Promise<Hex>; now: number }, body: { task: string; text: string; signature: string }) {
@@ -141,5 +174,72 @@ describe("brainchain_submit_lean_proof against the live brain's code", () => {
         receiptMessage(BigInt(chainId), board, { task: task.toString(), seq: 3, solver: "0xabcdef0000000000000000000000000000000001", sha256: digest, receivedAt: NOW }),
       );
     }
+  });
+});
+
+describe("brainchain_submit_lean_proof's delivery against the live brain's limits", () => {
+  /** A task hired to the tool's wallet: for a Lean task, on the attempt BrainChain lists for this text; otherwise with none listed. */
+  function hired(text: string, lean: boolean) {
+    const worker = privateKeyToAccount(generatePrivateKey());
+    const uploads: string[] = [];
+    const listed = lean ? [{ attempt: 1, solver: worker.address.toLowerCase(), sha256: proofSha256(text), receivedAt: new Date(NOW * 1000).toISOString(), state: "accepted" }] : [];
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url === `${DESK}/lean/attempts/12`) return new Response(JSON.stringify({ task: "12", attempts: listed }), { status: 200 });
+      const body = JSON.parse(String(init?.body)) as { text: string };
+      uploads.push(body.text);
+      const hash = keccak256(toBytes(body.text));
+      return new Response(JSON.stringify({ uri: `${DESK}/records/${hash}.txt`, hash }), { status: 200 });
+    }) as typeof globalThis.fetch;
+    const chain: ProofChain = {
+      account: worker.address,
+      task: async () => ({ poster: "0x00000000000000000000000000000000000000Aa", deadline: BigInt(NOW + 7_200), status: 2, model: workerId(worker.address), resultHash: NO_HASH }),
+      brain: async () => worker.address,
+      ethBalance: async () => 1n,
+      sign: (message) => worker.signMessage({ message }),
+      submit: async () => ({ tx: `0x${"fe".repeat(32)}` }),
+    };
+    return { uploads, proofs: createLeanProofs({ config: { desk: DESK, brainchain: MAINNET }, signer: () => worker, fetch, connect: () => chain, now: () => NOW * 1000 }) };
+  }
+
+  it("uses the brain's limits", () => {
+    expect([TOOL_MAX_PROOF_BYTES, TOOL_MAX_RESULT_BYTES, TOOL_MAX_LEAN_RESULT_BYTES]).toEqual([MAX_PROOF_BYTES, MAX_RESULT_BYTES, MAX_LEAN_RESULT_BYTES]);
+  });
+
+  it("uploads exactly the results the brain takes and grades, at each limit and one byte past it", async () => {
+    // A fence whose opening line is padded with spaces to `total` bytes in all, around a Lean file of `file` bytes.
+    const fenced = (total: number, file: number) => `\`\`\`lean${" ".repeat(total - file - 11)}\n${"a".repeat(file - 1)}\n\`\`\``;
+    const texts = [
+      ...[MAX_RESULT_BYTES, MAX_PROOF_BYTES, MAX_LEAN_RESULT_BYTES].flatMap((n) => ["a".repeat(n), "a".repeat(n + 1), "é".repeat(n / 2), "é".repeat(n / 2 + 1)]),
+      fenced(MAX_LEAN_RESULT_BYTES, MAX_PROOF_BYTES),
+      fenced(MAX_LEAN_RESULT_BYTES + 1, MAX_PROOF_BYTES),
+      fenced(MAX_PROOF_BYTES + 12, MAX_PROOF_BYTES + 1),
+      fenced(MAX_RESULT_BYTES + 12, MAX_RESULT_BYTES),
+    ];
+    for (const lean of [false, true]) {
+      for (const text of texts) {
+        const { uploads, proofs } = hired(text, lean);
+        const outcome = await proofs.submit(12n, text).then(
+          () => "delivered",
+          (error: Error) => error.message,
+        );
+        const what = `${lean ? "Lean" : "other"} task, ${toBytes(text).byteLength} bytes`;
+        if (brainDelivers(text, lean)) {
+          expect(outcome, what).toBe("delivered");
+          expect(uploads, what).toEqual([text]);
+        } else {
+          expect(outcome, what).toMatch(/ Nothing was uploaded or submitted\.$/);
+          expect(uploads, what).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it("sends an attempt of exactly 524,288 bytes, which the brain takes, and none a byte longer", async () => {
+    const { taken, proofs } = setup(MAINNET);
+    const text = "é".repeat(MAX_PROOF_BYTES / 2);
+    await proofs.submit(12n, leanAttempt({ task: "12", proof: text }).proof);
+    expect(taken.map((t) => t.status)).toEqual([202]);
+    expect(() => leanAttempt({ task: "12", proof: `${text}a` })).toThrow("proof is 524,289 bytes; the limit is 524,288.");
   });
 });

@@ -48,8 +48,8 @@ Usage:
                                  and serve them to brainchain_changes. See brainchain-mcp watch --help.
   brainchain-mcp solve [<problem> <file>]
                                  Answer an open problem on BrainChain's problem board: the answer in <file> is run through
-                                 the problem's checker and the decision is recorded. Without arguments it lists the
-                                 problems. See brainchain-mcp solve --help.
+                                 the problem's checker, or a Lean file through BrainChain's Lean check, and the decision
+                                 is recorded. Without arguments it lists the problems. See brainchain-mcp solve --help.
   brainchain-mcp claim [<problem> --wallet 0x...]
                                  Claim BrainChain's bounty for a Lean proof merged on the outside board the problem
                                  names, signed in with login as the account that sent it. Without arguments it lists the
@@ -151,9 +151,10 @@ if (command === undefined) {
         const { config } = settings();
         const { desk, terms } = deskFor(initWallet(process.env), version);
         if (typeof terms === "string" || terms.problem) fail(typeof terms === "string" ? terms : terms.problem!);
-        return { desk, origin: config.desk, cost: terms.gradeCost, ...(terms.wallet ? { wallet: terms.wallet } : {}), chain: terms.chain };
+        const pays = { network: config.network, asset: config.asset, payTo: config.payTo, token: config.token, maxPrice: config.maxPrice };
+        return { desk, origin: config.desk, cost: terms.gradeCost, ...(terms.wallet ? { wallet: terms.wallet } : {}), chain: terms.chain, pays };
       },
-      read: (path) => readFile(path, "utf8"),
+      read: (path) => readFile(path),
       wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       log: (line) => console.log(line),
       now: Date.now,

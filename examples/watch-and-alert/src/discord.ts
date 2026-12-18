@@ -40,7 +40,7 @@ async function remove(): Promise<void> {
 }
 
 try {
-  await client.connect(new StdioClientTransport({ command: "npx", args: ["-y", "brainchain-mcp@0.28.1"] }));
+  await client.connect(new StdioClientTransport({ command: "npx", args: ["-y", "brainchain-mcp@0.29.0"] }));
   await (process.argv.includes("--remove") ? remove() : watch());
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);

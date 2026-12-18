@@ -188,8 +188,8 @@ describe("callTool", () => {
       [{ task: "12", proof: file, file: "/tmp/Proof.lean" }, "Give proof or file, not both."],
       [{ task: "12", proof: 5 }, "proof must be a string, not a number."],
       [{ task: "12", proof: " \n\t" }, "proof is empty."],
-      [{ task: "12", proof: "x".repeat(100_001) }, "proof is 100,001 bytes; the limit is 100,000."],
-      [{ task: "12", proof: "é".repeat(50_001) }, "proof is 100,002 bytes; the limit is 100,000."],
+      [{ task: "12", proof: "x".repeat(524_289) }, "proof is 524,289 bytes; the limit is 524,288."],
+      [{ task: "12", proof: "é".repeat(262_145) }, "proof is 524,290 bytes; the limit is 524,288."],
       [{ task: "12", proof: file, decl: "Erdos1.erdos_1" }, "Unknown field: decl. This tool takes only task, proof, file."],
     ] as const) {
       const refused = await callTool(desk, SUBMIT_LEAN_PROOF_NAME, input, undefined, undefined, undefined, undefined, undefined, proofs);
@@ -200,6 +200,18 @@ describe("callTool", () => {
     expect((body(leaked) as { error: string }).error).toMatch(/^proof contains a GitHub token\./);
     expect(sent).toHaveLength(1);
     expect(body(await callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", proof: file }))).toEqual({ error: "This server has no Lean proof tool." });
+  });
+
+  it("takes a Lean file of exactly 524,288 bytes, as text or by its path", async () => {
+    const sent: [bigint, string][] = [];
+    const proofs: LeanProofs = { submit: async (task, text) => (sent.push([task, text]), { attempt: 1 }) };
+    const file = "é".repeat(262_144);
+    const path = join(mkdtempSync(join(tmpdir(), "lean-file-")), "Edge.lean");
+    writeFileSync(path, file);
+    for (const input of [{ task: "12", proof: "x".repeat(524_288) }, { task: "12", proof: file }, { task: "12", file: path }]) {
+      expect((await callTool(desk, SUBMIT_LEAN_PROOF_NAME, input, undefined, undefined, undefined, undefined, undefined, proofs)).isError).toBe(false);
+    }
+    expect(sent.map(([, text]) => Buffer.byteLength(text))).toEqual([524_288, 524_288, 524_288]);
   });
 
   it("reads a Lean file named by its path byte for byte, and refuses one it cannot send before anything is signed", async () => {
@@ -216,7 +228,7 @@ describe("callTool", () => {
     for (const [file, error] of [
       ["Proof.lean", "file must be an absolute path or start with ~/."],
       [join(folder, "missing.lean"), `file names ${join(folder, "missing.lean")}, which could not be read (ENOENT).`],
-      [write("big.lean", "x".repeat(100_001)), "file is 100,001 bytes; the limit is 100,000."],
+      [write("big.lean", "x".repeat(524_289)), "file is 524,289 bytes; the limit is 524,288."],
       [write("latin1.lean", Buffer.from([0x74, 0xe9, 0x0a])), `${join(folder, "latin1.lean")} is not valid UTF-8.`],
       [write("blank.lean", " \n\t\n"), "file is empty."],
     ] as const) {

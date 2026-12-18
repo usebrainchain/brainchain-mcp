@@ -31,8 +31,12 @@ import type { BrainChainConfig, Config } from "./config.js";
 import { brief, firstLine, jsonObject, retryAfter, sentence } from "./payments.js";
 import { taskBoardAbi } from "./shipped.js";
 
-/** The service's cap on a Lean file, sent as an attempt or delivered as a result. */
-export const MAX_PROOF_BYTES = 100_000;
+/** The most BrainChain takes for a Lean file: sent as an attempt, paid for as an answer with solve, or delivered as a Lean task's result. */
+export const MAX_PROOF_BYTES = 524_288;
+/** A Lean task's result is its file, bare or in a ```lean fence, and may run longer. */
+export const MAX_LEAN_RESULT_BYTES = MAX_PROOF_BYTES + 1_024;
+/** The most BrainChain takes for any other result: delivered for a task, or sent with brainchain_grade. */
+export const MAX_RESULT_BYTES = 100_000;
 /** Attempts close this long before the task's deadline, which leaves time for a check and a delivery. */
 export const CLOSE_SECONDS = 20n * 60n;
 
@@ -76,6 +80,19 @@ export function proofOf(text: string): string {
 
 /** The SHA-256 BrainChain records for an attempt, which the check's verdict binds. */
 export const proofSha256 = (text: string): string => createHash("sha256").update(proofOf(text), "utf8").digest("hex");
+
+/**
+ * Why BrainChain would refuse a text as a task's result, or its Lean check the file in it; undefined when neither would.
+ * A Lean task's result may wrap its file in a fence, and the check holds the file to MAX_PROOF_BYTES.
+ */
+function oversized(text: string, lean: boolean): string | undefined {
+  const n = (count: number) => count.toLocaleString("en-US");
+  const bytes = toBytes(text).byteLength;
+  if (!lean) return bytes > MAX_RESULT_BYTES ? `A result for a task that is not a Lean task may be at most ${n(MAX_RESULT_BYTES)} bytes, and this file is ${n(bytes)}.` : undefined;
+  if (bytes > MAX_LEAN_RESULT_BYTES) return `A Lean task's result may be at most ${n(MAX_LEAN_RESULT_BYTES)} bytes, and this text is ${n(bytes)}.`;
+  const file = toBytes(proofOf(text)).byteLength;
+  return file > MAX_PROOF_BYTES ? `A Lean task's file may be at most ${n(MAX_PROOF_BYTES)} bytes, and this one is ${n(file)}.` : undefined;
+}
 
 /** A worker's id on the board, which a hire names: its address left-padded to 32 bytes. */
 export const workerId = (account: Address): Hex => `0x${account.slice(2).toLowerCase().padStart(64, "0")}`;
@@ -393,13 +410,15 @@ export function createLeanProofs(options: LeanProofsOptions): LeanProofs {
     return reply.uri;
   }
 
-  async function deliver(c: ProofChain, base: Record<string, unknown>, task: bigint, text: string, hash: Hex, t: BoardTask, mine: AttemptView[]) {
+  async function deliver(c: ProofChain, base: Record<string, unknown>, task: bigint, text: string, hash: Hex, t: BoardTask, mine: AttemptView[], lean: boolean) {
     const won = mine.filter((a) => a.state === "accepted" && !a.passedOver);
     if (won.length > 0 && !won.some((a) => a.sha256 === base.sha256)) {
       throw new Error(
         `BrainChain hired this wallet for task ${task} on attempt ${won[0]!.attempt}, whose SHA-256 is ${won[0]!.sha256}, and this file's is ${String(base.sha256)}. Deliver the file that attempt sent: the grade is the Lean check of the delivered file. Nothing was uploaded or submitted.`,
       );
     }
+    const refused = oversized(text, lean);
+    if (refused) throw new Error(`${lean ? "" : `BrainChain took no attempts for task ${task}, so it is not a Lean task. `}${refused} Nothing was uploaded or submitted.`);
     if (BigInt(Math.floor(now() / 1000)) >= t.deadline) throw new Error(`Task ${task}'s deadline, ${iso(t.deadline)}, has passed, so its result can no longer be submitted. Nothing was uploaded or submitted.`);
     if (delivering.has(task)) throw new Error(`This server is already delivering task ${task}. Wait for that call's reply; this call sent nothing.`);
     delivering.add(task);
@@ -464,7 +483,10 @@ export function createLeanProofs(options: LeanProofsOptions): LeanProofs {
         return sent ? standing(base, sent, t) : send(c, base, task, text, hash, t);
       }
       const hiredHere = t.status >= HIRED && t.model.toLowerCase() === workerId(c.account);
-      if (hiredHere && t.status === HIRED && t.resultHash === NO_RESULT) return deliver(c, base, task, text, hash, t, mine);
+      // BrainChain takes attempts only for a task it reads as a Lean task, and while it takes them it hires a Lean task only
+      // for one, so a hired task it lists none for is not a Lean task. Without the list, BrainChain's service decides.
+      const lean = !("attempts" in listing) || listing.attempts.length > 0;
+      if (hiredHere && t.status === HIRED && t.resultHash === NO_RESULT) return deliver(c, base, task, text, hash, t, mine, lean);
       return moved(base, t, hiredHere, hash, mine);
     },
   };
