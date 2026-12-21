@@ -696,6 +696,105 @@ describe("paying on Base", () => {
   });
 });
 
+describe("paying for a task into escrow", () => {
+  const base = resolveConfig({ BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAY_ON: "base" });
+  const OPERATOR = "0x1111111111111111111111111111111111111111";
+  const held = { ...base, escrow: OPERATOR } as const;
+  type Signed = { payload: Record<string, unknown>; accepted: { scheme: string } };
+
+  /** The desk with its escrow lane open on Base: USDC paid outright, and USDC held under `operator`, with terms fresh at each 402. */
+  function escrowDesk(paid: (payment: Signed) => Response, { operator = OPERATOR, escrow = true } = {}) {
+    const seen: Signed[] = [];
+    const usdc = { scheme: "exact", network: base.network, amount: "1000000", asset: base.asset, payTo: base.payTo, maxTimeoutSeconds: 300, extra: { name: "USDC", version: "2" } };
+    const hold = () => {
+      const windowsClose = Math.floor(Date.now() / 1000) + 86_400 + 21_600;
+      return {
+        ...usdc,
+        scheme: "auth-capture",
+        extra: {
+          ...usdc.extra,
+          authCaptureEscrow: "0xf96815976523E00e65Be8f34cA5e64b4f41EB19c",
+          captureAuthorizer: operator,
+          operatorType: "custom",
+          paymentFlow: "escrow",
+          captureMode: "deferred",
+          feeRecipient: "0x2222222222222222222222222222222222222222",
+          minFeeBps: 100,
+          maxFeeBps: 100,
+          assetTransferMethod: "eip3009",
+          barBps: 8000,
+          task: `0x${"ab".repeat(24)}`,
+          windowsClose,
+          captureDeadline: windowsClose + 86_400,
+          refundDeadline: windowsClose + 86_400,
+        },
+      };
+    };
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.method === "GET") return noOrder();
+      const signature = request.headers.get("payment-signature");
+      if (!signature) {
+        const header = Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: request.url }, accepts: escrow ? [hold(), usdc] : [usdc] })).toString("base64");
+        return new Response("{}", { status: 402, headers: { "payment-required": header } });
+      }
+      const payment = JSON.parse(Buffer.from(signature, "base64").toString("utf8")) as Signed;
+      seen.push(payment);
+      return paid(payment);
+    }) as typeof fetch;
+    return { fetchImpl, seen };
+  }
+  const make = (fetchImpl: typeof fetch, using = held) => createDesk({ config: using, signer, approveCommand: "unused", fetch: fetchImpl });
+
+  it("holds a task's payment in escrow under BrainChain's contract, and the reply says until when", async () => {
+    const { fetchImpl, seen } = escrowDesk(accepted);
+    const d = make(fetchImpl);
+    const reply = (await d.post(task)) as Record<string, unknown>;
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.accepted.scheme).toBe("auth-capture");
+    expect(seen[0]!.payload).toMatchObject({ authorization: { to: "0x8612dfdc421f80336cd14E8EF9cb1E765dB5ab88", value: "1000000" } });
+    expect(seen[0]!.payload.salt).toMatch(/^0xabababababababababababababababababababababababab1f40/);
+    expect(reply).toMatchObject({ order: orderIdOf(seen[0]!), price: "1 test USDC", escrow: { contract: OPERATOR, barBps: 8000 } });
+    expect(Date.parse((reply.escrow as { captureDeadline: string }).captureDeadline) - Date.parse((reply.escrow as { windowsClose: string }).windowsClose)).toBe(86_400_000);
+    expect(d.spent()).toBe(1_000_000n);
+  });
+
+  it("pays a grade to the desk as before, since the desk holds only tasks in escrow", async () => {
+    const { fetchImpl, seen } = escrowDesk((payment) => new Response(JSON.stringify({ grade: orderIdOf(payment), state: "grading" }), { status: 202 }));
+    const reply = (await make(fetchImpl).grade({ brief: "Sort 3, 1 and 2.", result: "1, 2, 3" })) as Record<string, unknown>;
+    expect(seen[0]!.accepted.scheme).toBe("exact");
+    expect(seen[0]!.payload).not.toHaveProperty("salt");
+    expect(reply).not.toHaveProperty("escrow");
+  });
+
+  it("signs nothing when the desk offers no escrow for the task", async () => {
+    const { fetchImpl, seen } = escrowDesk(accepted, { escrow: false });
+    const d = make(fetchImpl);
+    await expect(d.post(task)).rejects.toThrow(
+      "The desk offered no way to pay for a task into escrow on Base Sepolia, and with BRAINCHAIN_ESCROW on this server pays for tasks only into escrow. Post again later, or unset BRAINCHAIN_ESCROW to pay the desk directly. Nothing was charged.",
+    );
+    expect(seen).toHaveLength(0);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("signs nothing when the escrow offered is held by another contract", async () => {
+    const { fetchImpl, seen } = escrowDesk(accepted, { operator: "0x3333333333333333333333333333333333333333" });
+    const d = make(fetchImpl);
+    await expect(d.post(task)).rejects.toThrow(
+      `The payment could not be prepared: The desk named 0x3333333333333333333333333333333333333333 to hold the payment, and this server pays only into escrow held by ${OPERATOR}. Nothing was charged.`,
+    );
+    expect(seen).toHaveLength(0);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("pays the desk outright with escrow off, even when the desk offers escrow first", async () => {
+    const { fetchImpl, seen } = escrowDesk(accepted);
+    const reply = (await make(fetchImpl, base).post(task)) as Record<string, unknown>;
+    expect(seen[0]!.accepted.scheme).toBe("exact");
+    expect(reply).not.toHaveProperty("escrow");
+  });
+});
+
 describe("input checks", () => {
   const never: Desk = {
     post: async () => {
@@ -1097,6 +1196,67 @@ describe("what brainchain_get_task says, for every order state and task status",
             if (state === "posted" && ["disputed", "ruled", "appealed", "refunded"].includes(status ?? "")) expect(done, at).toBe(false);
             if (state === "posted" && status === "graded" && accepted === false) expect(done, at).toBe(false);
           }
+        }
+      }
+    }
+  });
+});
+
+describe("what brainchain_get_task says of a payment held in escrow", () => {
+  const chain = config.chain;
+  const NOW = Date.parse("2026-11-04T12:00:00.000Z");
+  const by = "2026-11-04T18:00:00.000Z";
+  const ESCROW = "0xf96815976523E00e65Be8f34cA5e64b4f41EB19c";
+  const hold = { contract: "0x1111111111111111111111111111111111111111", escrow: ESCROW, windowsClose: "2026-11-05T06:00:00.000Z", captureDeadline: "2026-11-06T06:00:00.000Z" };
+  const read = (state: string, task?: Record<string, unknown>, extra: Record<string, unknown> = {}, escrow: Record<string, unknown> = {}) =>
+    guidance({ state, network: config.network, escrow: { ...hold, ...escrow }, ...(task ? { task } : {}), ...extra }, config, NOW);
+  const waits = (retryAfterSeconds: number, next: string) => ({ done: false, next, retryAfterSeconds });
+  const finished = (next: string) => ({ done: true, next });
+  const returns = `The escrow on ${chain} that holds the payment returns the full amount`;
+
+  it.each([
+    ["held", undefined, {}, {}, waits(20, `The payment is held in escrow on ${chain}, and the task is being posted.`)],
+    [
+      "capturing",
+      { status: "paid", accepted: true },
+      { resultText: "R" },
+      {},
+      finished(`BrainChain accepted the work and the model was paid. The result follows this summary. The escrow on ${chain} releases the payment to BrainChain once the dispute and appeal windows close at 2026-11-05T06:00:00.000Z.`),
+    ],
+    ["captured", { status: "paid", accepted: true }, {}, { tx: "0xcafe" }, finished(`BrainChain accepted the work and the model was paid. The escrow on ${chain} released the payment to BrainChain in 0xcafe.`)],
+    ["voiding", { status: "refunded", accepted: false }, { refundReason: "BrainChain did not accept the work." }, {}, waits(60, `BrainChain did not accept the work. ${returns} to the paying wallet.`)],
+    ["voided", { status: "refunded", accepted: false }, { refundReason: "BrainChain did not accept the work." }, { tx: "0xcafe" }, finished(`BrainChain did not accept the work. The escrow on ${chain} returned the full amount to the paying wallet in 0xcafe.`)],
+    [
+      "reclaimable",
+      { status: "graded", accepted: true },
+      {},
+      {},
+      finished(`No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: it calls reclaim on the escrow at ${ESCROW} with escrow.paymentInfo. Nothing moves the payment until then.`),
+    ],
+    ["reclaimed", { status: "graded", accepted: true }, {}, { tx: "0xcafe" }, finished(`The paying wallet took the full amount back from the escrow on ${chain} in 0xcafe.`)],
+    // While the order is posted, the task's status speaks, and a refund is the escrow's to make, never a transfer of the desk's.
+    [
+      "posted",
+      { status: "graded", accepted: false, due: { by } },
+      {},
+      {},
+      waits(6 * 3600 + 60, `BrainChain did not accept the work, so the result is withheld. ${returns}, unless the model disputes the grade before the dispute window closes at ${by} and a ruling pays it. Report this now, then read the order again after that time.`),
+    ],
+    ["posted", { status: "refunded" }, {}, {}, waits(60, `${returns}.`)],
+  ] as const)("%s, task %j", (state, task, extra, escrow, expected) => {
+    expect(read(state, task, extra, escrow)).toEqual(expected);
+  });
+
+  it("never says a refund is sent for a held payment, nor that it was captured or returned before it was", () => {
+    for (const state of ["paying", "unconfirmed", "failed", "held", "posted", "capturing", "captured", "voiding", "voided", "reclaimable", "reclaimed"]) {
+      for (const status of [undefined, "open", "hired", "delivered", "graded", "disputed", "paid", "refunded", "ruled", "appealed"]) {
+        for (const accepted of [undefined, true, false]) {
+          const { next } = read(state, status ? { status, accepted, due: { by } } : undefined, { refundReason: "Why." }, { tx: "0xcafe" });
+          const at = `${state}/${status}/${accepted}: ${next}`;
+          expect(next, at).not.toMatch(/refund is being sent|was refunded on|refunded on .* shortly/);
+          if (/released the payment/.test(next)) expect(state, at).toBe("captured");
+          if (/returned the full amount/.test(next)) expect(state, at).toBe("voided");
+          if (/took the full amount back/.test(next)) expect(state, at).toBe("reclaimed");
         }
       }
     }

@@ -320,7 +320,7 @@ export function getTaskTool(invalid?: string): Tool {
       "Read an order from brainchain_post_task: the payment, the task's status on BrainChain, the grade, the result text once the work is accepted, and the refund transaction if it is not. " +
       "BrainChain answers an order only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
       `A result over ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units (${UNITS}) is cut there, ending with a link to the full text. ` +
-      "Call again after `retryAfterSeconds` until `done` is true. `next` says what the order's state means and what to do. A rejected task stays not done until the refund is sent, when the dispute window closes. Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when `state` reads `refund-failed` and `next` says who to write to.",
+      "Call again after `retryAfterSeconds` until `done` is true. `next` says what the order's state means and what to do. A rejected task stays not done until the refund is sent, when the dispute window closes. Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when `state` reads `refund-failed` and `next` says who to write to. An order paid into escrow also carries `escrow`: the contract holding the payment, the bar, when the windows close, the capture deadline and where the payment stands. The escrow, not the desk, returns a refused task's payment.",
     inputSchema: {
       type: "object",
       properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: "Order id returned by brainchain_post_task." } },

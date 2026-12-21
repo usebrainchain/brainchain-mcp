@@ -73,6 +73,8 @@ Environment:
   BRAINCHAIN_DAILY_UNITS      Maximum the wallet pays per UTC day, on either chain, kept across restarts (default: no daily limit).
   BRAINCHAIN_MAX_BOND_UNITS   Maximum locked in one delivery bond on Shipped (default 10000000 = 10 USDG); bonds also draw on
                               the budget and the daily limit.
+  BRAINCHAIN_ESCROW           on pays for each task into escrow, released to BrainChain only when it accepts the work and
+                              otherwise returned in full (default off). Grades and exam sittings are paid as before.
   BRAINCHAIN_STATE_DIR        Where the daily limit's record is kept (default ~/.brainchain). Absolute or starting with ~/.
   BRAINCHAIN_MAKER_WALLETS    More wallets for brainchain_market_maker_holdings and brainchain_token_timeline to follow, as
                               Name=0xAddress separated by commas (at most 20). Nobody checks whose wallets they are; their
@@ -84,8 +86,8 @@ Environment:
   GITHUB_TOKEN                A GitHub token with no scopes, to read GitHub's API with its allowance in place of the 60
                               requests an hour GitHub allows one IP address. Sent to api.github.com only.
   BRAINCHAIN_FREE_URL         Where free checks are asked for (default ${FREE_URL} on mainnet; none on testnet).
-  BRAINCHAIN_DESK_URL, BRAINCHAIN_PAY_TO, BRAINCHAIN_PAYMENT_NETWORK, BRAINCHAIN_PAYMENT_ASSET, BRAINCHAIN_PAYMENT_RPC
-                              Advanced overrides of the network preset.
+  BRAINCHAIN_DESK_URL, BRAINCHAIN_PAY_TO, BRAINCHAIN_PAYMENT_NETWORK, BRAINCHAIN_PAYMENT_ASSET, BRAINCHAIN_PAYMENT_RPC,
+  BRAINCHAIN_ESCROW_CONTRACT  Advanced overrides of the network preset.
 `;
 
 function fail(message: string): never {

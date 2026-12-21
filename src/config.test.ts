@@ -130,6 +130,22 @@ describe("resolveConfig", () => {
     expect(read("examples/openclaw/brainchain/SKILL.md")).toContain("base (USDC, the default)");
   });
 
+  it("pays tasks into escrow only once BRAINCHAIN_ESCROW is on, under a contract it can name", () => {
+    expect(resolveConfig({})).not.toHaveProperty("escrow");
+    expect(resolveConfig({ BRAINCHAIN_ESCROW: "off", BRAINCHAIN_ESCROW_CONTRACT: "0x1111111111111111111111111111111111111111" })).not.toHaveProperty("escrow");
+    expect(resolveConfig({ BRAINCHAIN_ESCROW: "ON", BRAINCHAIN_ESCROW_CONTRACT: "0x1111111111111111111111111111111111111111" }).escrow).toBe("0x1111111111111111111111111111111111111111");
+    expect(() => resolveConfig({ BRAINCHAIN_ESCROW: "yes" })).toThrow("BRAINCHAIN_ESCROW must be on or off.");
+    expect(() => resolveConfig({ BRAINCHAIN_ESCROW: "on", BRAINCHAIN_ESCROW_CONTRACT: "0x12" })).toThrow("BRAINCHAIN_ESCROW_CONTRACT must be a 0x-prefixed, 40-character hex address.");
+    expect(() => resolveConfig({ BRAINCHAIN_ESCROW: "on" })).toThrow("BRAINCHAIN_ESCROW is on, but BrainChain has no escrow contract on Base yet. Unset BRAINCHAIN_ESCROW to pay the desk directly.");
+    expect(() => resolveConfig({ BRAINCHAIN_ESCROW: "on", BRAINCHAIN_PAY_ON: "robinhood", BRAINCHAIN_NETWORK: "testnet" })).toThrow("no escrow contract on Robinhood Chain testnet yet");
+    // The network's contract holds payments for the network's desk, so another desk names its own.
+    expect(() => resolveConfig({ BRAINCHAIN_ESCROW: "on", BRAINCHAIN_DESK_URL: "http://localhost:8080", BRAINCHAIN_PAY_TO: "0x000000000000000000000000000000000000dEaD" })).toThrow(
+      "BRAINCHAIN_DESK_URL names a desk other than the network's own, so with BRAINCHAIN_ESCROW on, set BRAINCHAIN_ESCROW_CONTRACT to the contract that holds that desk's escrow payments.",
+    );
+    // A server that only reads never pays, into escrow or otherwise.
+    expect(resolveConfig({ BRAINCHAIN_ESCROW: "maybe" }, { payments: false })).not.toHaveProperty("escrow");
+  });
+
   it("refuses an unknown chain", () => {
     expect(() => resolveConfig({ BRAINCHAIN_PAY_ON: "solana" })).toThrow(/robinhood or base/);
   });

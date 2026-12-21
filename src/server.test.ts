@@ -240,6 +240,7 @@ describe("the server", () => {
       [{ BRAINCHAIN_PAYMENT_ASSET: "usdg" }, "BRAINCHAIN_PAYMENT_ASSET must be a 0x-prefixed, 40-character hex address."],
       [{ BRAINCHAIN_PAY_TO: "0x12" }, "BRAINCHAIN_PAY_TO must be a 0x-prefixed, 40-character hex address."],
       [{ BRAINCHAIN_DESK_URL: "http://127.0.0.1:4000" }, "BRAINCHAIN_DESK_URL names a desk other than the network's own, so set BRAINCHAIN_PAY_TO"],
+      [{ BRAINCHAIN_ESCROW: "on" }, "BRAINCHAIN_ESCROW is on, but BrainChain has no escrow contract on Base yet."],
     ] as const) {
       const asked: string[] = [];
       const fetchImpl = (async (input: RequestInfo | URL) => {

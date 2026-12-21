@@ -4,6 +4,7 @@ import { wrapFetchWithPayment, x402Client, type PaymentRequirements } from "@x40
 import { keccak256, parseAbi, RpcRequestError, toBytes } from "viem";
 
 import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINUTES, type Config } from "./config.js";
+import { escrowScheme, heldIn } from "./escrow.js";
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
 import { createLimits, type Hold, type Limits } from "./limits.js";
 import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
@@ -252,6 +253,9 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       return `The desk asked to be paid on terms this server does not accept: ${refused ?? refusedTerms([])} Nothing was charged.`;
     }
     if (/No network\/scheme registered/.test(message)) {
+      if (kind === "task" && config.escrow) {
+        return `The desk offered no way to pay for a task into escrow on ${config.chain}, and with BRAINCHAIN_ESCROW on this server pays for tasks only into escrow. Post again later, or unset BRAINCHAIN_ESCROW to pay the desk directly. Nothing was charged.`;
+      }
       return `The desk does not take payment on ${config.chain} (${config.network}). Check BRAINCHAIN_NETWORK and BRAINCHAIN_PAY_ON. Nothing was charged.`;
     }
     if (/Failed to parse payment requirements/.test(message)) {
@@ -379,12 +383,12 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   /**
    * A fetch that pays what the desk asks, to this desk alone and at most `cap` a payment, and notes in `payment`
    * how far it got. Every request it sends ends when `signal` aborts. With `authorize`, an offer paid by transfer
-   * authorization is taken over one through Permit2, which needs an approval first. Once `cancel` aborts, nothing
-   * more is signed.
+   * authorization is taken over one through Permit2, which needs an approval first. With `escrow`, only an offer to
+   * hold the payment in escrow under config.escrow is taken. Once `cancel` aborts, nothing more is signed.
    */
-  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false, cancel?: AbortSignal): typeof fetch {
+  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, { authorize = false, escrow, cancel }: { authorize?: boolean; escrow?: `0x${string}`; cancel?: AbortSignal } = {}): typeof fetch {
     const client = x402Client.fromConfig({
-      schemes: [{ network: config.network, client: new ExactEvmScheme(account()) }],
+      schemes: [{ network: config.network, client: escrow ? escrowScheme(account(), escrow) : new ExactEvmScheme(account()) }],
       ...(authorize ? { paymentRequirementsSelector: (_version: number, offers: PaymentRequirements[]) => byAuthorization(offers)! } : {}),
       spendControls: { allowedAssets: [{ network: config.network, asset: config.asset, maxAmountPerPayment: cap.toString() }] },
       policies: [
@@ -448,7 +452,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const price = () => `${formatUnits(payment.hold?.amount ?? 0n)} ${config.token}`;
     const receipt = (id: string) => {
       if (payment.hold) held.set(keyed(kind, id), payment.hold);
-      return kind === "task" ? { order: id, price: price(), statusUrl: `${endpoint}/${id}` } : { grade: id, price: price(), statusUrl: `${gradesEndpoint}/${id}` };
+      const escrow = heldIn(payment.signed);
+      return kind === "task" ? { order: id, price: price(), statusUrl: `${endpoint}/${id}`, ...(escrow ? { escrow } : {}) } : { grade: id, price: price(), statusUrl: `${gradesEndpoint}/${id}` };
     };
 
     const limit = timeLimit();
@@ -459,7 +464,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     cancel?.addEventListener("abort", stop, { once: true });
     let response: Response;
     try {
-      response = await payingFetch(payment, config.maxPrice, limit.signal, false, cancel)(url, {
+      response = await payingFetch(payment, config.maxPrice, limit.signal, { cancel, ...(kind === "task" && config.escrow ? { escrow: config.escrow } : {}) })(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -711,7 +716,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const payment: Payment = {};
     const limit = timeLimit();
     try {
-      const answer = await payingFetch(payment, price, limit.signal, true)(route.exam, { method: "POST", headers: { "content-type": "application/json" }, body }).catch(failure);
+      const answer = await payingFetch(payment, price, limit.signal, { authorize: true })(route.exam, { method: "POST", headers: { "content-type": "application/json" }, body }).catch(failure);
       if (payment.signed && payment.header) return await follow(key, { id: orderIdOf(payment.signed), body, header: payment.header, hold: payment.hold, permit2: payment.permit2 }, answer, limit.signal);
       // No payment was signed, so nothing can have been charged. This is BrainChain turning the request away before
       // the desk asked for payment, such as a wallet that does not hold the id, and its reason is passed on.
@@ -1103,7 +1108,7 @@ const PAYMENT_HEADERS = ["payment-signature", "x-payment"];
 /** One payment as it goes: what it holds against the limits, what was signed, and the header it left in. */
 interface Payment {
   hold?: Hold;
-  signed?: { payload: unknown };
+  signed?: { payload: unknown; accepted?: PaymentRequirements };
   header?: [string, string];
   /** Why every term the desk offered was turned down, when all were. */
   refused?: string;
@@ -1173,7 +1178,11 @@ export interface Guidance {
 export function guidance(view: Record<string, unknown>, config: Pick<Config, "terms">, now = Date.now()): Guidance {
   const task = (view.task ?? {}) as { status?: string; accepted?: boolean; due?: { by?: unknown } };
   const wait = (retryAfterSeconds: number, next: string): Guidance => ({ done: false, next, retryAfterSeconds });
-  const { chain, escrow } = paidOn(view.network);
+  const paidThrough = paidOn(view.network);
+  const { chain } = paidThrough;
+  // A payment held under JudgedCapture comes with the hold's own terms and status.
+  const hold = fields(view.escrow);
+  const escrow = paidThrough.escrow || typeof hold.contract === "string";
   // The desk sends no refund for an escrowed order: the escrow gives the money back, with no transaction of the desk's to wait for.
   const escrowReturns = `escrow on ${chain} that holds the payment returns the full amount`;
   const refunding = escrow ? `The ${escrowReturns}.` : `The refund is being sent on ${chain}.`;
@@ -1188,6 +1197,7 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
   const result = fetched ? " The result follows this summary." : link ? ` The result is at ${link}.` : "";
   // Accepted comes from the grade alone: a ruling can pay work the grade rejected.
   const paid = (): Guidance => ({ done: true, next: `${task.accepted === true ? "BrainChain accepted the work and the model was paid" : "The model was paid"}.${result}` });
+  const tx = typeof hold.tx === "string" ? ` in ${hold.tx}` : "";
   // Not done: the caller is owed a refund transaction, and the model can still dispute.
   // The caller hears the verdict now and comes back once, when the window has closed.
   const rejected = (): Guidance => {
@@ -1222,6 +1232,23 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
       return wait(30, "The payment may have gone through; BrainChain is checking it against the chain. Do not post the task again.");
     case "refunding":
       return wait(60, `${why}${refunding}`);
+    case "held":
+      return wait(20, `The payment is held in escrow on ${chain}, and the task is being posted.`);
+    case "capturing":
+      return { done: true, next: `${paid().next} The escrow on ${chain} releases the payment to BrainChain once the dispute and appeal windows close${typeof hold.windowsClose === "string" ? ` at ${hold.windowsClose}` : ""}.` };
+    case "captured":
+      return { done: true, next: `${paid().next} The escrow on ${chain} released the payment to BrainChain${tx}.` };
+    case "voiding":
+      return wait(60, `${why}The ${escrowReturns} to the paying wallet.`);
+    case "voided":
+      return { done: true, next: `${why}The escrow on ${chain} returned the full amount to the paying wallet${tx}.` };
+    case "reclaimable":
+      return {
+        done: true,
+        next: `No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: it calls reclaim on the escrow${typeof hold.escrow === "string" ? ` at ${hold.escrow}` : ""} with escrow.paymentInfo. Nothing moves the payment until then.`,
+      };
+    case "reclaimed":
+      return { done: true, next: `The paying wallet took the full amount back from the escrow on ${chain}${tx}.` };
   }
 
   switch (task.status) {

@@ -91,6 +91,17 @@
           "format": "number"
         },
         {
+          "name": "BRAINCHAIN_ESCROW",
+          "description": "on pays for each task into escrow on the paying chain: released to BrainChain only when it accepts the work, and otherwise returned to the paying wallet in full. Grades and exam sittings are paid as before.",
+          "isRequired": false,
+          "format": "string",
+          "default": "off",
+          "choices": [
+            "off",
+            "on"
+          ]
+        },
+        {
           "name": "BRAINCHAIN_STATE_DIR",
           "description": "Folder where the daily total is kept, one file per network and wallet. Defaults to ~/.brainchain.",
           "isRequired": false,
@@ -154,6 +165,12 @@
         {
           "name": "BRAINCHAIN_PAYMENT_RPC",
           "description": "Advanced: an http or https RPC URL for the payment chain, used to read the wallet's balance and to send the Permit2 approval.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "BRAINCHAIN_ESCROW_CONTRACT",
+          "description": "Advanced: the contract that holds a task's payment in escrow, in place of BrainChain's own on the paying chain. A custom desk with BRAINCHAIN_ESCROW on needs its own.",
           "isRequired": false,
           "format": "string"
         }
