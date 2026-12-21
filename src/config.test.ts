@@ -19,7 +19,14 @@ describe("resolveConfig", () => {
       chain: "Base",
       permit2: false,
     });
-    expect(config.terms).toEqual({ cost: "1 USDC", gradeCost: "0.25 USDC", budget: "10 USDC", chain: "Base", finalAfter: "about six hours" });
+    expect(config.terms).toEqual({
+      cost: "1 USDC",
+      gradeCost: "0.25 USDC",
+      budget: "10 USDC",
+      chain: "Base",
+      finalAfter: "about six hours",
+      stagedClosed: "BrainChain has no contract on Base to hold a staged job's payment yet, so staged jobs cannot be paid for.",
+    });
     expect(resolveConfig({ BRAINCHAIN_PAY_ON: "base" })).toEqual(config);
   });
 
@@ -36,7 +43,14 @@ describe("resolveConfig", () => {
       chain: "Robinhood Chain",
       permit2: true,
     });
-    expect(config.terms).toEqual({ cost: "1 USDG", gradeCost: "0.25 USDG", budget: "10 USDG", chain: "Robinhood Chain", finalAfter: "about six hours" });
+    expect(config.terms).toEqual({
+      cost: "1 USDG",
+      gradeCost: "0.25 USDG",
+      budget: "10 USDG",
+      chain: "Robinhood Chain",
+      finalAfter: "about six hours",
+      stagedClosed: "Staged jobs are paid in USDC on Base, and this server pays on Robinhood Chain. Set BRAINCHAIN_PAY_ON to base to post one.",
+    });
     expect(resolveConfig({ BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAY_ON: "Robinhood" })).toMatchObject({ network: "eip155:46630", token: "test USDG", permit2: true });
   });
 
@@ -144,6 +158,21 @@ describe("resolveConfig", () => {
     );
     // A server that only reads never pays, into escrow or otherwise.
     expect(resolveConfig({ BRAINCHAIN_ESCROW: "maybe" }, { payments: false })).not.toHaveProperty("escrow");
+  });
+
+  it("pays for a staged job only into a StagedCapture it can name, on Base", () => {
+    const contract = "0x1111111111111111111111111111111111111111";
+    expect(resolveConfig({}).staged).toEqual({ closed: "BrainChain has no contract on Base to hold a staged job's payment yet, so staged jobs cannot be paid for." });
+    expect(resolveConfig({ BRAINCHAIN_NETWORK: "testnet" }).staged).toEqual({ closed: "BrainChain has no contract on Base Sepolia to hold a staged job's payment yet, so staged jobs cannot be paid for." });
+    expect(resolveConfig({ BRAINCHAIN_STAGED_CONTRACT: contract })).toMatchObject({ staged: { contract }, terms: { cost: "1 USDC" } });
+    expect(resolveConfig({ BRAINCHAIN_STAGED_CONTRACT: contract }).terms).not.toHaveProperty("stagedClosed");
+    expect(() => resolveConfig({ BRAINCHAIN_STAGED_CONTRACT: "0x12" })).toThrow("BRAINCHAIN_STAGED_CONTRACT must be a 0x-prefixed, 40-character hex address.");
+    // The network's contract holds payments for the network's desk, so another desk names its own.
+    expect(resolveConfig({ BRAINCHAIN_DESK_URL: "http://localhost:8080", BRAINCHAIN_PAY_TO: "0x000000000000000000000000000000000000dEaD" }).staged).toEqual({
+      closed: "BRAINCHAIN_DESK_URL names a desk other than the network's own, so set BRAINCHAIN_STAGED_CONTRACT to the contract that holds that desk's staged payments to post a staged job there.",
+    });
+    // A server that only reads leaves the setting at the preset.
+    expect(resolveConfig({ BRAINCHAIN_STAGED_CONTRACT: "0x12" }, { payments: false }).staged).toHaveProperty("closed");
   });
 
   it("refuses an unknown chain", () => {

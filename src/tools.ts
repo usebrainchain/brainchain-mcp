@@ -19,6 +19,7 @@ import { blockOf, ChainError, inTurn, tokenFacts, type Moment } from "./history.
 import { MAKERS_NAME, MAKERS_TOOL, readMakerHoldings, type MakerBoard } from "./makers.js";
 import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap, type MarketCapBoard } from "./marketcap.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL, traceOutcomes, traceQuery } from "./outcomes.js";
+import { MAX_STAGES } from "./escrow.js";
 import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
@@ -46,10 +47,13 @@ export interface Terms {
   problem?: string;
   /** Set when a server with no wallet can grade through BrainChain's free checks: what they cover and how to sign in, said in place of the wallet's price. */
   free?: string;
+  /** Why this server cannot pay for a staged job; absent when it can. */
+  stagedClosed?: string;
 }
 
 export const POST_TASK_NAME = "brainchain_post_task";
 export const POST_LEAN_PROOF_NAME = "brainchain_post_lean_proof";
+export const POST_STAGED_NAME = "brainchain_post_staged_job";
 export const SUBMIT_LEAN_PROOF_NAME = "brainchain_submit_lean_proof";
 /** The desk's cap on a task as it goes on chain: title, brief, levels and pass level as JSON. */
 export const MAX_TASK_BYTES = 64_000;
@@ -178,6 +182,44 @@ export function postTaskTool(terms: Terms | string): Tool {
           `Returns an order id for ${GET_TASK_NAME}; results usually arrive within minutes. If the reply says possiblyCharged, do not post the task again: read the order with ${GET_TASK_NAME}. ` +
           `While this server keeps running, an identical post within ${REPOST_AFTER_MINUTES} minutes returns the first post's order, marked duplicate, instead of paying again, unless ${GET_TASK_NAME} has read that order's payment as failed.`,
     inputSchema: POST_TASK_INPUT,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  };
+}
+
+const POST_STAGED_INPUT: Tool["inputSchema"] = {
+  type: "object",
+  properties: {
+    stages: {
+      type: "array",
+      items: { ...POST_TASK_INPUT, properties: { title: POST_TASK_INPUT.properties!.title, brief: POST_TASK_INPUT.properties!.brief, levels: POST_TASK_INPUT.properties!.levels } },
+      minItems: 2,
+      maxItems: MAX_STAGES,
+      description: `One task per stage, in order, from 2 to ${MAX_STAGES}: each with a title, a brief and two or three quality levels, as ${POST_TASK_NAME} takes them. Every stage runs at once, so a stage cannot build on another's result.`,
+    },
+  },
+  required: ["stages"],
+  additionalProperties: false,
+};
+
+/** A staged job: one payment held in escrow on Base for every stage, each stage graded and paid for on its own. */
+export function postStagedTool(terms: Terms | string): Tool {
+  const about =
+    `Pay once for a job in stages. Each stage is a task of its own on BrainChain, posted, hired and graded as ${POST_TASK_NAME} does, and the whole price is held in escrow on Base under BrainChain's staged-payment contract. ` +
+    `BrainChain is paid a stage's amount only when it accepts that stage's work, once the stage's dispute and appeal windows close. A refused stage's amount comes back to the paying wallet when the last stage is decided, and if any stage is undecided a day after the windows close, the wallet takes back everything still held. ` +
+    `Before it signs, this server checks that BrainChain's own contract holds the payment, that the plan has one stage per brief at no more than this server's price per task, and that the windows close within 14 days. ` +
+    `Every stage's decision is public and names its task, so a staged job cannot be private. `;
+  const closed = typeof terms === "string" ? undefined : terms.stagedClosed;
+  return {
+    name: POST_STAGED_NAME,
+    title: "Post a staged job to BrainChain",
+    description:
+      typeof terms === "string"
+        ? `${invalidSetting(terms)}${about}`
+        : (terms.problem ? invalidSetting(terms.problem) : closed ? `Not available: ${closed} Until then this tool only returns that error. ` : "") +
+          about +
+          `Each stage costs ${terms.cost}, all paid at once from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""}. ` +
+          `Returns the job's id, the price and one order id per stage for ${GET_TASK_NAME}, with the escrow's contract, bar, windows' close and capture deadline. If the reply says possiblyCharged, do not post the job again: read the stages' orders with ${GET_TASK_NAME}.`,
+    inputSchema: POST_STAGED_INPUT,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   };
 }
@@ -320,7 +362,8 @@ export function getTaskTool(invalid?: string): Tool {
       "Read an order from brainchain_post_task: the payment, the task's status on BrainChain, the grade, the result text once the work is accepted, and the refund transaction if it is not. " +
       "BrainChain answers an order only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
       `A result over ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units (${UNITS}) is cut there, ending with a link to the full text. ` +
-      "Call again after `retryAfterSeconds` until `done` is true. `next` says what the order's state means and what to do. A rejected task stays not done until the refund is sent, when the dispute window closes. Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when `state` reads `refund-failed` and `next` says who to write to. An order paid into escrow also carries `escrow`: the contract holding the payment, the bar, when the windows close, the capture deadline and where the payment stands. The escrow, not the desk, returns a refused task's payment.",
+      "Call again after `retryAfterSeconds` until `done` is true. `next` says what the order's state means and what to do. A rejected task stays not done until the refund is sent, when the dispute window closes. Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when `state` reads `refund-failed` and `next` says who to write to. An order paid into escrow also carries `escrow`: the contract holding the payment, the bar, when the windows close, the capture deadline and where the payment stands. The escrow, not the desk, returns a refused task's payment. " +
+      `A stage of a job from ${POST_STAGED_NAME} is read the same way, with its id from that job's reply, and its \`escrow.stage\` names its index and every stage's order. A refused stage's amount comes back when the job's last stage is decided.`,
     inputSchema: {
       type: "object",
       properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: "Order id returned by brainchain_post_task." } },
@@ -512,6 +555,8 @@ export interface GradeRequest {
 export interface Desk {
   /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. */
   post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal): Promise<unknown>;
+  /** A staged job: one payment held in escrow for every stage, each stage posted and graded as a task of its own. */
+  postStaged(stages: TaskRequest[], signal?: AbortSignal): Promise<unknown>;
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
@@ -733,6 +778,23 @@ function leanFile(value: unknown): string {
   }
 }
 
+/** A staged job's stages, each checked as a post's brief is, its errors named by the stage's place in the list. */
+export function stagedJob(input: Record<string, unknown>): TaskRequest[] {
+  const { stages } = input;
+  if (stages === undefined) throw new Error("stages is required.");
+  if (!Array.isArray(stages)) throw new Error(`stages must be an array of tasks, not ${typeName(stages)}.`);
+  if (stages.length < 2 || stages.length > MAX_STAGES) throw new Error(`stages must list 2 to ${MAX_STAGES} tasks; this lists ${stages.length}. A single task is posted with ${POST_TASK_NAME}.`);
+  return stages.map((stage: unknown, i) => {
+    if (stage === null || typeof stage !== "object" || Array.isArray(stage)) throw new Error(`stages[${i}] must be an object with title, brief and levels, not ${typeName(stage)}.`);
+    try {
+      refuseUnknownFields(stage as Record<string, unknown>, (POST_STAGED_INPUT.properties!.stages as { items: Tool["inputSchema"] }).items);
+      return checkBrief(stage as Record<string, unknown>);
+    } catch (error) {
+      throw new Error(`stages[${i}]: ${(error as Error).message}`);
+    }
+  });
+}
+
 export function checkBrief(input: Record<string, unknown>): TaskRequest {
   const title = text("title", input.title, 120);
   if (/[\n\r\u2028\u2029]/.test(title)) throw new Error("title must be one line.");
@@ -940,6 +1002,10 @@ export async function callTool(
     if (name === POST_TASK_NAME) {
       refuseUnknownFields(input, POST_TASK_INPUT);
       return reply(await desk.post(checkBrief(input), signal));
+    }
+    if (name === POST_STAGED_NAME) {
+      refuseUnknownFields(input, POST_STAGED_INPUT);
+      return reply(await desk.postStaged(stagedJob(input), signal));
     }
     if (name === POST_LEAN_PROOF_NAME) {
       refuseUnknownFields(input, LEAN_PROOF_INPUT);

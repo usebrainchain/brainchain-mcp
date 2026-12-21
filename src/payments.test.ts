@@ -11,9 +11,10 @@ import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
 
 import { REPOST_AFTER_MINUTES, resolveConfig } from "./config.js";
+import { planSalt, stageOrder } from "./escrow.js";
 import { createLimits } from "./limits.js";
 import { BODY_LIMIT, canonicalStringify, createDesk, guidance, orderIdOf, paidOn, READ_SECONDS, readMessage } from "./payments.js";
-import { callTool, checkBrief, POST_TASK_NAME, type Desk } from "./tools.js";
+import { callTool, checkBrief, POST_STAGED_NAME, POST_TASK_NAME, type Desk } from "./tools.js";
 
 // Anvil's second default account: a public test key that holds nothing anywhere.
 const signer = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
@@ -795,6 +796,196 @@ describe("paying for a task into escrow", () => {
   });
 });
 
+describe("paying for a staged job", () => {
+  const base = resolveConfig({ BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAY_ON: "base" });
+  const STAGED = "0x5555555555555555555555555555555555555555";
+  const open = { ...base, staged: { contract: STAGED } } as const;
+  const stages = [task, { ...task, title: "Summarise the proof" }, { ...task, title: "Translate the summary" }];
+  type Signed = { payload: { salt: `0x${string}`; authorization: { value: string } }; accepted: { amount: string; extra: { stages: { task: `0x${string}`; windowsClose: number; amount: string }[] } } };
+
+  /**
+   * The desk's staged route on Base: a 402 with a fresh plan of one stage per brief at `price`, all closing together,
+   * and `paid` for a paid request. `count` changes how many stages the plan has, and `amounts` what each asks.
+   */
+  function stagedDesk(
+    paid: (payment: Signed, job: `0x${string}`) => Response,
+    { price = "1000000", count, amounts, operator = STAGED, view = noOrder }: { price?: string; count?: number; amounts?: string[]; operator?: string; view?: (order: string) => Response } = {},
+  ) {
+    const seen: Signed[] = [];
+    const bodies: unknown[] = [];
+    const urls: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      urls.push(request.url);
+      if (request.method === "GET") return view(request.url.slice(request.url.lastIndexOf("/") + 1));
+      const body = (await request.json()) as { stages: unknown[] };
+      const signature = request.headers.get("payment-signature");
+      if (!signature) {
+        const windowsClose = Math.floor(Date.now() / 1000) + 86_400 + 21_600;
+        const n = count ?? body.stages.length;
+        const plan = Array.from({ length: n }, (_, i) => ({ task: `0x${String(i + 1).padStart(2, "0").repeat(24)}`, windowsClose, amount: amounts?.[i] ?? price }));
+        const accept = {
+          scheme: "auth-capture",
+          network: base.network,
+          amount: String(plan.reduce((sum, stage) => sum + BigInt(stage.amount), 0n)),
+          asset: base.asset,
+          payTo: base.payTo,
+          maxTimeoutSeconds: 300,
+          extra: {
+            name: "USDC",
+            version: "2",
+            authCaptureEscrow: "0xf96815976523E00e65Be8f34cA5e64b4f41EB19c",
+            captureAuthorizer: operator,
+            operatorType: "custom",
+            paymentFlow: "escrow",
+            captureMode: "deferred",
+            feeRecipient: "0x2222222222222222222222222222222222222222",
+            minFeeBps: 100,
+            maxFeeBps: 100,
+            assetTransferMethod: "eip3009",
+            barBps: 8000,
+            stages: plan,
+            captureDeadline: windowsClose + 86_400,
+            refundDeadline: windowsClose + 86_400,
+          },
+        };
+        const header = Buffer.from(JSON.stringify({ x402Version: 2, resource: { url: request.url }, accepts: [accept] })).toString("base64");
+        return new Response("{}", { status: 402, headers: { "payment-required": header } });
+      }
+      bodies.push(body);
+      const payment = JSON.parse(Buffer.from(signature, "base64").toString("utf8")) as Signed;
+      seen.push(payment);
+      return paid(payment, orderIdOf(payment));
+    }) as typeof fetch;
+    return { fetchImpl, seen, bodies, urls };
+  }
+  const held = (_: Signed, job: `0x${string}`) =>
+    new Response(JSON.stringify({ job, orders: [0, 1, 2].map((i) => ({ order: stageOrder(job, i), status: `/x402/tasks/${stageOrder(job, i)}`, state: "held" })) }), { status: 202 });
+  const make = (fetchImpl: typeof fetch, using: typeof base = open, funds?: () => Promise<{ balance: bigint }>) =>
+    createDesk({ config: using, signer, approveCommand: "unused", fetch: fetchImpl, postTimeoutMs: 10_000, ...(funds ? { funds } : {}) });
+
+  it("pays once for every stage into escrow under BrainChain's StagedCapture, and returns each stage's order", async () => {
+    const { fetchImpl, seen, bodies, urls } = stagedDesk(held);
+    const d = make(fetchImpl);
+    const reply = (await d.postStaged(stages)) as { job: string; price: string; stages: { order: string; statusUrl: string; state: string }[]; escrow: Record<string, unknown>; next: string };
+    expect(urls.every((url) => url === `${base.desk}/x402/staged`)).toBe(true);
+    expect(bodies).toEqual([{ stages }]);
+    expect(seen).toHaveLength(1);
+    const plan = { barBps: 8000, stages: seen[0]!.accepted.extra.stages.map((s) => ({ task: s.task, windowsClose: s.windowsClose, amount: BigInt(s.amount) })) };
+    expect(BigInt(seen[0]!.payload.salt)).toBe(planSalt(plan));
+    expect(seen[0]!.payload.authorization.value).toBe("3000000");
+    const job = orderIdOf(seen[0]!);
+    expect(reply).toMatchObject({ job, price: "3 test USDC", escrow: { contract: STAGED, barBps: 8000 } });
+    expect(reply.stages).toEqual([0, 1, 2].map((i) => ({ order: stageOrder(job, i), statusUrl: `${base.desk}/x402/tasks/${stageOrder(job, i)}`, state: "held" })));
+    expect(reply.next).toContain("A refused stage's amount comes back to this wallet when the last stage is decided.");
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("returns the first job for an identical one, instead of paying again", async () => {
+    const { fetchImpl, seen } = stagedDesk(held);
+    const d = make(fetchImpl);
+    const first = (await d.postStaged(stages)) as { job: string };
+    expect(await d.postStaged(stages)).toMatchObject({ job: first.job, duplicate: true });
+    expect(seen).toHaveLength(1);
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("signs nothing, and asks the desk nothing, while it has no contract to pay into", async () => {
+    const { fetchImpl, urls } = stagedDesk(held);
+    const closed = resolveConfig({ BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAY_ON: "robinhood" });
+    await expect(make(fetchImpl, closed).postStaged(stages)).rejects.toThrow(
+      "Staged jobs are paid in USDC on Base, and this server pays on Robinhood Chain testnet. Set BRAINCHAIN_PAY_ON to base to post one. Nothing was charged.",
+    );
+    await expect(make(fetchImpl, base).postStaged(stages)).rejects.toThrow("BrainChain has no contract on Base Sepolia to hold a staged job's payment yet, so staged jobs cannot be paid for. Nothing was charged.");
+    expect(urls).toEqual([]);
+  });
+
+  it("signs nothing for a plan with a stage more than the briefs sent", async () => {
+    const { fetchImpl, seen } = stagedDesk(held, { count: 4 });
+    const d = make(fetchImpl, { ...open, maxPrice: 2_000_000n });
+    await expect(d.postStaged(stages)).rejects.toThrow("The payment could not be prepared: The desk's staged offer has 4 stages, and this job has 3. Nothing was charged.");
+    expect(seen).toHaveLength(0);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("signs nothing for stages above this server's price per task", async () => {
+    const { fetchImpl, seen } = stagedDesk(held, { price: "1000001" });
+    const d = make(fetchImpl);
+    await expect(d.postStaged(stages)).rejects.toThrow(
+      "The desk asked more for 3 stages than this server pays: at most 1 test USDC a stage (BRAINCHAIN_MAX_PRICE_UNITS), 3 in all. Nothing was charged.",
+    );
+    expect(seen).toHaveLength(0);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("signs nothing for one stage above this server's price per task, though the job's total is within it", async () => {
+    const { fetchImpl, seen } = stagedDesk(held, { amounts: ["500000", "1500000", "1000000"] });
+    const d = make(fetchImpl);
+    await expect(d.postStaged(stages)).rejects.toThrow("The payment could not be prepared: The desk's staged offer asks 1500000 for stage 2, and this server pays at most 1000000 a stage. Nothing was charged.");
+    expect(seen).toHaveLength(0);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("signs nothing for a plan held by another contract", async () => {
+    const { fetchImpl, seen } = stagedDesk(held, { operator: "0x3333333333333333333333333333333333333333" });
+    await expect(make(fetchImpl).postStaged(stages)).rejects.toThrow(`The desk named 0x3333333333333333333333333333333333333333 to hold the payment, and this server pays only into escrow held by ${STAGED}.`);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("says so when the desk takes no staged jobs", async () => {
+    const fetchImpl = (async () => new Response(JSON.stringify({ error: "Not found." }), { status: 404 })) as unknown as typeof fetch;
+    await expect(make(fetchImpl).postStaged(stages)).rejects.toThrow(
+      `The desk at ${base.desk} takes no staged jobs just now, so nothing was signed. Post each stage with brainchain_post_task instead. Nothing was charged.`,
+    );
+  });
+
+  it("gives the amount back and says how much to send when the desk refuses a short wallet's payment", async () => {
+    const { fetchImpl, seen } = stagedDesk(() => new Response(JSON.stringify({ error: "invalid_auth_capture_evm_insufficient_balance" }), { status: 402 }));
+    const d = make(fetchImpl, open, async () => ({ balance: 1_200_000n }));
+    await expect(d.postStaged(stages)).rejects.toThrow(
+      `The paying wallet holds 1.2 test USDC on Base Sepolia, and these 3 stages cost 3 test USDC in all. Nothing was charged. Send at least 1.8 test USDC to ${signer.address} on Base Sepolia, then post the job again.`,
+    );
+    expect(seen).toHaveLength(1);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("keeps the amount counted when the desk refuses a payment it already holds a stage for", async () => {
+    const holding = () => new Response(JSON.stringify({ state: "held", network: base.network }));
+    const { fetchImpl, seen } = stagedDesk(() => new Response(JSON.stringify({ error: "Payment failed." }), { status: 402 }), { view: holding });
+    const d = make(fetchImpl, open, async () => ({ balance: 1_200_000n }));
+    const reply = (await d.postStaged(stages)) as { job: string; possiblyCharged: boolean; error: string };
+    expect(reply).toMatchObject({ job: orderIdOf(seen[0]!), possiblyCharged: true, error: expect.stringContaining("The desk answered 402 (Payment failed), and it holds the order as held.") });
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("keeps the amount counted and names every stage's order when the payment may have gone into escrow", async () => {
+    const { fetchImpl, seen } = stagedDesk(() => new Response(JSON.stringify({ error: "The payment may have gone into escrow and is being checked." }), { status: 502 }));
+    const d = make(fetchImpl);
+    const reply = (await d.postStaged(stages)) as { job: string; stages: { order: string }[]; possiblyCharged: boolean; error: string };
+    const job = orderIdOf(seen[0]!);
+    expect(reply).toMatchObject({ job, possiblyCharged: true, error: "The desk answered 502. The payment may have gone through. Read each stage's order with brainchain_get_task; do not post the job again." });
+    expect(reply.stages.map((s) => s.order)).toEqual([0, 1, 2].map((i) => stageOrder(job, i)));
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("gives the amount back once when the payment failed, however many of its stages are read", async () => {
+    const failed = () => new Response(JSON.stringify({ state: "failed", network: base.network }));
+    const { fetchImpl } = stagedDesk(held, { view: failed });
+    const d = make(fetchImpl);
+    const { stages: orders } = (await d.postStaged(stages)) as { stages: { order: string }[] };
+    expect(d.spent()).toBe(3_000_000n);
+    for (const { order } of orders) await d.get(order);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("knows a stage it paid for when the desk has no record of it yet", async () => {
+    const { fetchImpl } = stagedDesk(held);
+    const d = make(fetchImpl);
+    const { stages: orders } = (await d.postStaged(stages)) as { stages: { order: string }[] };
+    expect(await d.get(orders[1]!.order)).toMatchObject({ error: "The desk has no order with this id.", done: false, retryAfterSeconds: 60 });
+  });
+});
+
 describe("input checks", () => {
   const never: Desk = {
     post: async () => {
@@ -815,6 +1006,36 @@ describe("input checks", () => {
       const result = await callTool(never, POST_TASK_NAME, input);
       expect(result.isError).toBe(true);
     }
+  });
+
+  it("refuses a staged job the desk would refuse, naming the stage, before anything is signed", async () => {
+    const staged: Desk = { ...never, postStaged: async () => {
+      throw new Error("should not be called");
+    } };
+    for (const [input, error] of [
+      [{}, "stages is required."],
+      [{ stages: task }, "stages must be an array of tasks, not an object."],
+      [{ stages: [task] }, "stages must list 2 to 16 tasks; this lists 1. A single task is posted with brainchain_post_task."],
+      [{ stages: Array(17).fill(task) }, "stages must list 2 to 16 tasks; this lists 17."],
+      [{ stages: [task, "x"] }, "stages[1] must be an object with title, brief and levels, not a string."],
+      [{ stages: [task, { title: "t", brief: "b" }] }, "stages[1]: levels is required."],
+      [{ stages: [{ ...task, title: "   " }, task] }, "stages[0]: title"],
+      [{ stages: [task, { ...task, private: true }] }, "stages[1]: "],
+      [{ stages: [task, task], private: true }, "private"],
+    ] as const) {
+      const result = await callTool(staged, POST_STAGED_NAME, input);
+      expect(result.isError, JSON.stringify(input).slice(0, 80)).toBe(true);
+      expect(JSON.parse((result.content[0] as { text: string }).text).error).toContain(error);
+    }
+  });
+
+  it("hands a staged job's checked stages to the desk, trimmed, in order", async () => {
+    const postStaged = vi.fn(async (stages: unknown) => ({ stages }));
+    const second = { title: "Second", brief: "Do the second part.", levels: ["no", "yes"] };
+    const result = await callTool({ ...never, postStaged }, POST_STAGED_NAME, { stages: [{ ...task, title: ` ${task.title} ` }, second] });
+    expect(result.isError).toBeFalsy();
+    expect(postStaged).toHaveBeenCalledOnce();
+    expect(postStaged.mock.calls[0]![0]).toEqual([checkBrief(task), checkBrief(second)]);
   });
 
   it("measures what is sent: trimmed, with briefs up to 32,000 characters", () => {
@@ -1245,6 +1466,69 @@ describe("what brainchain_get_task says of a payment held in escrow", () => {
     ["posted", { status: "refunded" }, {}, {}, waits(60, `${returns}.`)],
   ] as const)("%s, task %j", (state, task, extra, escrow, expected) => {
     expect(read(state, task, extra, escrow)).toEqual(expected);
+  });
+
+  describe("for one stage of a staged job", () => {
+    const stage = { index: 1, of: 3, job: `0x${"11".repeat(32)}`, orders: [] };
+    const readStage = (state: string, task?: Record<string, unknown>, extra: Record<string, unknown> = {}, escrow: Record<string, unknown> = {}) => read(state, task, extra, { stage, ...escrow });
+    const comesBack = `The escrow on ${chain} returns this stage's amount to the paying wallet once every stage is decided`;
+
+    it.each([
+      [
+        "capturing",
+        { status: "paid", accepted: true },
+        {},
+        {},
+        finished(`BrainChain accepted the work and the model was paid. The escrow on ${chain} releases this stage's amount to BrainChain once its dispute and appeal windows close at 2026-11-05T06:00:00.000Z.`),
+      ],
+      ["captured", { status: "paid", accepted: true }, {}, { tx: "0xcafe" }, finished(`BrainChain accepted the work and the model was paid. The escrow on ${chain} released this stage's amount to BrainChain in 0xcafe.`)],
+      [
+        "voiding",
+        { status: "refunded", accepted: false },
+        { refundReason: "BrainChain did not accept the work." },
+        {},
+        waits(60, `BrainChain did not accept the work. BrainChain is recording the refusal in the escrow on ${chain}. This stage's amount stays there until every stage is decided, then goes back to the paying wallet.`),
+      ],
+      [
+        "voided",
+        { status: "refunded", accepted: false },
+        { refundReason: "BrainChain did not accept the work." },
+        { tx: "0xcafe" },
+        finished("BrainChain did not accept the work. This stage's amount goes back to the paying wallet with the call that settles the job's last stage; escrow.status says whether that call has been made. escrow.stage.orders lists every stage's order."),
+      ],
+      [
+        "reclaimable",
+        { status: "graded", accepted: true },
+        {},
+        {},
+        finished(`The capture deadline passed before every stage was decided, so the paying wallet takes back everything the escrow on ${chain} still holds for the job: it calls reclaim on the escrow at ${ESCROW} with escrow.paymentInfo, once for the whole job. Nothing moves the payment until then.`),
+      ],
+      ["reclaimed", { status: "graded", accepted: true }, {}, { tx: "0xcafe" }, finished(`The paying wallet took back what the escrow on ${chain} still held for the job in 0xcafe.`)],
+      [
+        "posted",
+        { status: "graded", accepted: false, due: { by } },
+        {},
+        {},
+        waits(6 * 3600 + 60, `BrainChain did not accept the work, so the result is withheld. ${comesBack}, unless the model disputes the grade before the dispute window closes at ${by} and a ruling pays it. Report this now, then read the order again after that time.`),
+      ],
+      ["posted", { status: "refunded" }, {}, {}, waits(60, `${comesBack}.`)],
+      ["held", undefined, {}, {}, waits(20, `The payment is held in escrow on ${chain}, and the task is being posted.`)],
+    ] as const)("%s, task %j", (state, task, extra, escrow, expected) => {
+      expect(readStage(state, task, extra, escrow)).toEqual(expected);
+    });
+
+    it("never says a refused stage's amount came back in full or on its own", () => {
+      for (const state of ["paying", "unconfirmed", "failed", "held", "posted", "capturing", "captured", "voiding", "voided", "reclaimable", "reclaimed"]) {
+        for (const status of [undefined, "open", "hired", "delivered", "graded", "disputed", "paid", "refunded", "ruled", "appealed"]) {
+          for (const accepted of [undefined, true, false]) {
+            const { next } = readStage(state, status ? { status, accepted, due: { by } } : undefined, { refundReason: "Why." }, { tx: "0xcafe" });
+            const at = `${state}/${status}/${accepted}: ${next}`;
+            expect(next, at).not.toMatch(/refund is being sent|was refunded on|returned the full amount|takes the full amount back|took the full amount back|returns the full amount/);
+            if (/released this stage's amount/.test(next)) expect(state, at).toBe("captured");
+          }
+        }
+      }
+    });
   });
 
   it("never says a refund is sent for a held payment, nor that it was captured or returned before it was", () => {

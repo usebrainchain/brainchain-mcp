@@ -56,6 +56,12 @@ const PRESETS = {
  */
 const ESCROW: Record<"mainnet" | "testnet", Partial<Record<"robinhood" | "base", `0x${string}`>>> = { mainnet: {}, testnet: {} };
 
+/**
+ * BrainChain's StagedCapture on Base and on Base Sepolia: the one contract this server lets hold a staged job's payment.
+ * A network is listed once its contract is deployed.
+ */
+const STAGED: Partial<Record<"mainnet" | "testnet", `0x${string}`>> = {};
+
 /** BrainChain's own chain, which every message an agent signs for the licence exam names. */
 const BRAINCHAIN_ID = { mainnet: 274663, testnet: 274630 } as const;
 
@@ -133,6 +139,8 @@ export interface Config {
   payTo: `0x${string}`;
   /** With BRAINCHAIN_ESCROW on, the JudgedCapture a task's payment is held under; tasks are then paid into escrow only. */
   escrow?: `0x${string}`;
+  /** The StagedCapture a staged job's one payment is held under, or why this server cannot pay for a staged job. */
+  staged: { contract: `0x${string}` } | { closed: string };
   rpc: string;
   chain: string;
   token: string;
@@ -237,6 +245,17 @@ function escrowContract(env: Record<string, string | undefined>, desk: string, p
   return published;
 }
 
+/** Where a staged job's payment can be held: BrainChain's StagedCapture for the network's own desk, on Base only. */
+function stagedContract(env: Record<string, string | undefined>, desk: string, presetDesk: string, published: `0x${string}` | undefined, payOn: string, chain: string): Config["staged"] {
+  if (envString(env, "BRAINCHAIN_STAGED_CONTRACT") !== undefined) return { contract: envAddress(env, "BRAINCHAIN_STAGED_CONTRACT", "") };
+  if (new URL(desk).href !== new URL(presetDesk).href) {
+    return { closed: "BRAINCHAIN_DESK_URL names a desk other than the network's own, so set BRAINCHAIN_STAGED_CONTRACT to the contract that holds that desk's staged payments to post a staged job there." };
+  }
+  if (payOn !== "base") return { closed: `Staged jobs are paid in USDC on Base, and this server pays on ${chain}. Set BRAINCHAIN_PAY_ON to base to post one.` };
+  if (!published) return { closed: `BrainChain has no contract on ${chain} to hold a staged job's payment yet, so staged jobs cannot be paid for.` };
+  return { contract: published };
+}
+
 /** Settings only a payment reads: one the server cannot use stops the tools that pay, and the rest go on without it. */
 export const PAYMENT_SETTINGS = [
   "BRAINCHAIN_MAX_PRICE_UNITS",
@@ -250,6 +269,7 @@ export const PAYMENT_SETTINGS = [
   "BRAINCHAIN_PAYMENT_RPC",
   "BRAINCHAIN_ESCROW",
   "BRAINCHAIN_ESCROW_CONTRACT",
+  "BRAINCHAIN_STAGED_CONTRACT",
 ];
 
 /** With `payments: false` the PAYMENT_SETTINGS are left at the preset, for a server that only reads until they are fixed. */
@@ -280,6 +300,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
     throw new Error("BRAINCHAIN_DESK_URL names a desk other than the network's own, so set BRAINCHAIN_PAY_TO to the address that desk takes payment at: this server pays no other address.");
   }
   const escrow = escrowContract(env, desk, preset.desk, ESCROW[name][payOn], preset.chain);
+  const staged = stagedContract(env, desk, preset.desk, STAGED[name], payOn, preset.chain);
   // Under a raised ceiling the desk may have raised its prices too, so a cost is named only up to the ceiling.
   const cost = (price: bigint) => (maxPrice > PRICE.task ? `at most ${formatUnits(maxPrice)} ${preset.token}` : `${formatUnits(price)} ${preset.token}`);
   const refused = (price: bigint, what: string) =>
@@ -298,6 +319,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
     asset: envAddress(env, "BRAINCHAIN_PAYMENT_ASSET", preset.asset),
     payTo: envAddress(env, "BRAINCHAIN_PAY_TO", preset.payTo),
     ...(escrow ? { escrow } : {}),
+    staged,
     rpc: envUrl(env, "BRAINCHAIN_PAYMENT_RPC", preset.rpc),
     chain: preset.chain,
     token: preset.token,
@@ -318,6 +340,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
       ...(refuses.task ? { refuses } : {}),
       chain: preset.chain,
       finalAfter: preset.finalAfter,
+      ...("closed" in staged ? { stagedClosed: staged.closed } : {}),
     },
   };
 }

@@ -1,10 +1,10 @@
 import type { ClientEvmSigner } from "@x402/evm";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
-import { wrapFetchWithPayment, x402Client, type PaymentRequirements } from "@x402/fetch";
-import { keccak256, parseAbi, RpcRequestError, toBytes } from "viem";
+import { wrapFetchWithPayment, x402Client, type PaymentRequirements, type SchemeNetworkClient } from "@x402/fetch";
+import { keccak256, parseAbi, RpcRequestError, toBytes, type Hex } from "viem";
 
 import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINUTES, type Config } from "./config.js";
-import { escrowScheme, heldIn } from "./escrow.js";
+import { escrowScheme, heldIn, stagedScheme, stageOrder } from "./escrow.js";
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
 import { createLimits, type Hold, type Limits } from "./limits.js";
 import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
@@ -333,8 +333,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const key = keyed(kind, id);
     paid.get(key)?.forget();
     const hold = held.get(key);
-    held.delete(key);
-    if (hold) await limits.give(hold);
+    if (!hold) return;
+    // A staged job's stages share its one payment, which fails for all of them together and is given back once.
+    for (const [other, kept] of held) if (kept === hold) held.delete(other);
+    await limits.give(hold);
   }
 
   /** An agent that retries a post it gave up waiting on gets the first order back instead of paying twice. */
@@ -353,7 +355,15 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     return once(key, now, () => pay("grade", request, signal), "grade");
   }
 
-  function once(key: string, now: number, send: () => Promise<unknown>, kind: Kind): Promise<unknown> {
+  /** As post, for a staged job: an identical job within the window returns the first job instead of paying again. */
+  function postStaged(stages: TaskRequest[], signal?: AbortSignal): Promise<unknown> {
+    const now = Date.now();
+    for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
+    const key = canonicalStringify({ kind: "staged", network: config.network, stages });
+    return once(key, now, () => payStaged(stages, signal), "staged");
+  }
+
+  function once(key: string, now: number, send: () => Promise<unknown>, kind: Kind | "staged"): Promise<unknown> {
     const previous = recent.get(key);
     if (previous) return previous.reply.then((reply) => ({ ...(reply as object), duplicate: true }));
 
@@ -363,8 +373,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       if (recent.get(key) === entry) recent.delete(key);
     };
     entry.reply.then((reply) => {
-      const { [kind === "task" ? "order" : kind === "grade" ? "grade" : "sitting"]: id, state, briefs } = reply as Record<string, unknown>;
-      if (typeof id === "string" && kind !== "exam") paid.set(keyed(kind, id), { at: now, forget });
+      const { [kind === "task" ? "order" : kind === "grade" ? "grade" : kind === "staged" ? "job" : "sitting"]: id, state, briefs, stages } = reply as Record<string, unknown>;
+      // A staged job's stages are orders like any task's, each read at the task route.
+      if (kind === "staged" && Array.isArray(stages)) for (const { order } of stages as { order: string }[]) paid.set(keyed("task", order), { at: now, forget });
+      if (typeof id === "string" && kind !== "exam" && kind !== "staged") paid.set(keyed(kind, id), { at: now, forget });
       // A failed grade's reply says to send it again, and sending it again must not return this reply. Nor must a
       // sitting that came back without its briefs, which is read from the desk when asked for again, or a void one,
       // which the agent may sit again at once.
@@ -383,12 +395,17 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   /**
    * A fetch that pays what the desk asks, to this desk alone and at most `cap` a payment, and notes in `payment`
    * how far it got. Every request it sends ends when `signal` aborts. With `authorize`, an offer paid by transfer
-   * authorization is taken over one through Permit2, which needs an approval first. With `escrow`, only an offer to
-   * hold the payment in escrow under config.escrow is taken. Once `cancel` aborts, nothing more is signed.
+   * authorization is taken over one through Permit2, which needs an approval first. With `scheme`, only offers that
+   * scheme signs are taken, such as one to hold the payment in escrow. Once `cancel` aborts, nothing more is signed.
    */
-  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, { authorize = false, escrow, cancel }: { authorize?: boolean; escrow?: `0x${string}`; cancel?: AbortSignal } = {}): typeof fetch {
+  function payingFetch(
+    payment: Payment,
+    cap: bigint,
+    signal: AbortSignal,
+    { authorize = false, scheme = (wallet) => new ExactEvmScheme(wallet), cancel }: { authorize?: boolean; scheme?: (wallet: Signer) => SchemeNetworkClient; cancel?: AbortSignal } = {},
+  ): typeof fetch {
     const client = x402Client.fromConfig({
-      schemes: [{ network: config.network, client: escrow ? escrowScheme(account(), escrow) : new ExactEvmScheme(account()) }],
+      schemes: [{ network: config.network, client: scheme(account()) }],
       ...(authorize ? { paymentRequirementsSelector: (_version: number, offers: PaymentRequirements[]) => byAuthorization(offers)! } : {}),
       spendControls: { allowedAssets: [{ network: config.network, asset: config.asset, maxAmountPerPayment: cap.toString() }] },
       policies: [
@@ -464,7 +481,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     cancel?.addEventListener("abort", stop, { once: true });
     let response: Response;
     try {
-      response = await payingFetch(payment, config.maxPrice, limit.signal, { cancel, ...(kind === "task" && config.escrow ? { escrow: config.escrow } : {}) })(url, {
+      const escrow = kind === "task" ? config.escrow : undefined;
+      response = await payingFetch(payment, config.maxPrice, limit.signal, { cancel, ...(escrow ? { scheme: (wallet: Signer) => escrowScheme(wallet, escrow) } : {}) })(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -512,6 +530,111 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
 
     await unreserve(payment);
     if (response.status === 402 || response.status === 412) throw new PaymentRefused(await explainRefusal(kind, refusalCode(response.status, reply), PRICE[kind], payment.permit2));
+    throw new Error(typeof reply.error === "string" && reply.error.trim() ? `${sentence(reply.error)} Nothing was charged.` : `The desk answered ${response.status}. Nothing was charged.`);
+  }
+
+  /** Why the desk's staged offer was not signed, or a staged payment not prepared, in words a person or model can act on. */
+  async function explainStaged(error: unknown, count: number, refused?: string): Promise<string> {
+    const message = firstLine(error);
+    if (/rejected by spendControls/.test(message)) {
+      return `The desk asked more for ${count} stages than this server pays: at most ${formatUnits(config.maxPrice)} ${config.token} a stage (BRAINCHAIN_MAX_PRICE_UNITS), ${formatUnits(config.maxPrice * BigInt(count))} in all. Nothing was charged.`;
+    }
+    if (/No network\/scheme registered/.test(message)) return `The desk offered no way to pay for a staged job into escrow on ${config.chain}. Nothing was charged.`;
+    return explainUnsigned("task", error, refused);
+  }
+
+  /** Explains a staged payment the desk refused, from the wallet's balance where it can be read, and from the desk's own code where it cannot. */
+  async function refusedStaged(reason: unknown, total: bigint, count: number): Promise<string> {
+    const code = typeof reason === "string" ? reason.trim() : "";
+    const funds = options.funds ? await until(AbortSignal.timeout(10_000), options.funds()).catch(() => undefined) : undefined;
+    const cost = `these ${count} stages cost ${formatUnits(total)} ${config.token} in all`;
+    if (funds && funds.balance < total) {
+      return `The paying wallet holds ${formatUnits(funds.balance)} ${config.token} on ${config.chain}, and ${cost}. Nothing was charged. Send at least ${formatUnits(total - funds.balance)} ${config.token} to ${account().address} on ${config.chain}, then post the job again.`;
+    }
+    if (!funds && /insufficient_(balance|funds)$/.test(code)) {
+      return `The paying wallet holds too little ${config.token} on ${config.chain}: ${cost}. Nothing was charged. Send ${config.token} to ${account().address} on ${config.chain}, then post the job again.`;
+    }
+    return code ? `The desk refused the payment: ${sentence(code)} Nothing was charged.` : "The desk refused the payment. Nothing was charged.";
+  }
+
+  /**
+   * A staged job: one payment for every stage, held in escrow under BrainChain's StagedCapture on Base. The desk posts
+   * each stage as a task of its own, read with get like any order. As with pay, a payment already signed is followed
+   * to its end, and `cancel` stops only what is not signed yet.
+   */
+  async function payStaged(stages: TaskRequest[], cancel?: AbortSignal): Promise<unknown> {
+    if ("closed" in config.staged) throw new Error(`${config.staged.closed} Nothing was charged.`);
+    const operator = config.staged.contract;
+    const count = stages.length;
+    const withdrawn = "The call was cancelled before any payment was signed, so nothing was posted. Nothing was charged.";
+    if (cancel?.aborted) throw new Error(withdrawn);
+    const payment: Payment = {};
+    const receipt = (job: Hex, states: unknown[] = []) => {
+      const orders = stages.map((_, index) => stageOrder(job, index));
+      if (payment.hold) for (const order of orders) held.set(keyed("task", order), payment.hold);
+      const escrow = heldIn(payment.signed);
+      return {
+        job,
+        price: `${formatUnits(payment.hold?.amount ?? 0n)} ${config.token}`,
+        stages: orders.map((order, index) => ({ order, statusUrl: `${endpoint}/${order}`, ...(typeof states[index] === "string" ? { state: states[index] } : {}) })),
+        ...(escrow ? { escrow } : {}),
+      };
+    };
+    const unconfirmed = (job: Hex, cause: string) => ({
+      ...receipt(job),
+      possiblyCharged: true,
+      error: `${cause} The payment may have gone through. Read each stage's order with brainchain_get_task; do not post the job again.`,
+    });
+
+    const limit = timeLimit();
+    const stop = () => {
+      if (!payment.signed && !payment.hold) limit.abort(cancel?.reason);
+    };
+    cancel?.addEventListener("abort", stop, { once: true });
+    let response: Response;
+    try {
+      const scheme = (wallet: Signer) => stagedScheme(wallet, operator, count, config.maxPrice);
+      response = await payingFetch(payment, config.maxPrice * BigInt(count), limit.signal, { cancel, scheme })(`${config.desk}/x402/staged`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ stages }),
+      });
+    } catch (error) {
+      limit.clear();
+      if (payment.signed) return unconfirmed(orderIdOf(payment.signed), `The desk did not confirm the job (${firstLine(error)}).`);
+      if (cancel?.aborted) {
+        await unreserve(payment);
+        throw new Error(withdrawn);
+      }
+      const why = await explainStaged(error, count, payment.refused);
+      throw /Payment creation aborted: |rejected by spendControls/.test(firstLine(error)) ? new PaymentRefused(why) : new Error(why);
+    } finally {
+      cancel?.removeEventListener("abort", stop);
+    }
+    const reply = (await until(limit.signal, jsonObject(response)).catch(() => undefined)) ?? {};
+    limit.clear();
+    const { signed } = payment;
+    if (response.ok) {
+      if (!signed) throw new Error(`The desk at ${config.desk} answered ${response.status} without asking for payment, so nothing was posted. Check BRAINCHAIN_DESK_URL. Nothing was charged.`);
+      const job = orderIdOf(signed);
+      const states = Array.isArray(reply.orders) ? (reply.orders as { state?: unknown }[]).map((o) => o?.state) : [];
+      return {
+        ...receipt(job, states),
+        next: "Each stage is posted and graded as a task of its own: read each stage's order with brainchain_get_task. An accepted stage's amount goes to BrainChain once its dispute and appeal windows close. A refused stage's amount comes back to this wallet when the last stage is decided.",
+      };
+    }
+    // A 402 may have charged the payment unless the desk has no order for its first stage or gave it up.
+    if (signed && !refusedBeforeSettling(response.status)) return unconfirmed(orderIdOf(signed), `The desk answered ${response.status}.`);
+    if (signed && response.status === 402) {
+      const open = await stillOpen("task", stageOrder(orderIdOf(signed), 0));
+      const reason = typeof reply.error === "string" && reply.error.trim() ? ` (${reply.error.trim().replace(/[.!?]+$/, "")})` : "";
+      if (open) return unconfirmed(orderIdOf(signed), `The desk answered 402${reason}, and ${open}.`);
+    }
+
+    const total = payment.hold?.amount ?? config.maxPrice * BigInt(count);
+    await unreserve(payment);
+    if (signed && response.status === 402) throw new PaymentRefused(await refusedStaged(refusalCode(response.status, reply), total, count));
+    if (response.status === 404 && !signed) throw new Error(`The desk at ${config.desk} takes no staged jobs just now, so nothing was signed. Post each stage with brainchain_post_task instead. Nothing was charged.`);
     throw new Error(typeof reply.error === "string" && reply.error.trim() ? `${sentence(reply.error)} Nothing was charged.` : `The desk answered ${response.status}. Nothing was charged.`);
   }
 
@@ -1026,7 +1149,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     paid.set(keyed("grade", id), { at: Date.now(), forget: () => {} });
   }
 
-  return { post, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
+  return { post, postStaged, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
 }
 
 /** A payment the wallet's own limits or the desk turned down, so nothing was charged and sending it again changes nothing yet. */
@@ -1183,8 +1306,11 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
   // A payment held under JudgedCapture comes with the hold's own terms and status.
   const hold = fields(view.escrow);
   const escrow = paidThrough.escrow || typeof hold.contract === "string";
+  // One stage of a staged job: its amount is one part of a payment held for every stage, and a refused stage's part
+  // leaves the escrow only with the call that settles the job's last stage.
+  const staged = typeof fields(hold.stage).index === "number";
   // The desk sends no refund for an escrowed order: the escrow gives the money back, with no transaction of the desk's to wait for.
-  const escrowReturns = `escrow on ${chain} that holds the payment returns the full amount`;
+  const escrowReturns = staged ? `escrow on ${chain} returns this stage's amount to the paying wallet once every stage is decided` : `escrow on ${chain} that holds the payment returns the full amount`;
   const refunding = escrow ? `The ${escrowReturns}.` : `The refund is being sent on ${chain}.`;
   // Without a task the desk could not post the order, so no work ever existed.
   const why = typeof view.refundReason === "string" ? `${view.refundReason} ` : task.status === undefined ? "The task could not be posted. " : "";
@@ -1215,6 +1341,31 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
     );
   };
 
+  const closes = typeof hold.windowsClose === "string" ? ` at ${hold.windowsClose}` : "";
+  const at = typeof hold.escrow === "string" ? ` at ${hold.escrow}` : "";
+  if (staged) {
+    switch (view.state) {
+      case "capturing":
+        return { done: true, next: `${paid().next} The escrow on ${chain} releases this stage's amount to BrainChain once its dispute and appeal windows close${closes}.` };
+      case "captured":
+        return { done: true, next: `${paid().next} The escrow on ${chain} released this stage's amount to BrainChain${tx}.` };
+      case "voiding":
+        return wait(60, `${why}BrainChain is recording the refusal in the escrow on ${chain}. This stage's amount stays there until every stage is decided, then goes back to the paying wallet.`);
+      case "voided":
+        return {
+          done: true,
+          next: `${why}This stage's amount goes back to the paying wallet with the call that settles the job's last stage; escrow.status says whether that call has been made. escrow.stage.orders lists every stage's order.`,
+        };
+      case "reclaimable":
+        return {
+          done: true,
+          next: `The capture deadline passed before every stage was decided, so the paying wallet takes back everything the escrow on ${chain} still holds for the job: it calls reclaim on the escrow${at} with escrow.paymentInfo, once for the whole job. Nothing moves the payment until then.`,
+        };
+      case "reclaimed":
+        return { done: true, next: `The paying wallet took back what the escrow on ${chain} still held for the job${tx}.` };
+    }
+  }
+
   switch (view.state) {
     case "paid-out":
       return paid();
@@ -1235,7 +1386,7 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
     case "held":
       return wait(20, `The payment is held in escrow on ${chain}, and the task is being posted.`);
     case "capturing":
-      return { done: true, next: `${paid().next} The escrow on ${chain} releases the payment to BrainChain once the dispute and appeal windows close${typeof hold.windowsClose === "string" ? ` at ${hold.windowsClose}` : ""}.` };
+      return { done: true, next: `${paid().next} The escrow on ${chain} releases the payment to BrainChain once the dispute and appeal windows close${closes}.` };
     case "captured":
       return { done: true, next: `${paid().next} The escrow on ${chain} released the payment to BrainChain${tx}.` };
     case "voiding":
@@ -1245,7 +1396,7 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
     case "reclaimable":
       return {
         done: true,
-        next: `No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: it calls reclaim on the escrow${typeof hold.escrow === "string" ? ` at ${hold.escrow}` : ""} with escrow.paymentInfo. Nothing moves the payment until then.`,
+        next: `No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: it calls reclaim on the escrow${at} with escrow.paymentInfo. Nothing moves the payment until then.`,
       };
     case "reclaimed":
       return { done: true, next: `The paying wallet took the full amount back from the escrow on ${chain}${tx}.` };

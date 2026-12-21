@@ -87,7 +87,8 @@ Environment:
                               requests an hour GitHub allows one IP address. Sent to api.github.com only.
   BRAINCHAIN_FREE_URL         Where free checks are asked for (default ${FREE_URL} on mainnet; none on testnet).
   BRAINCHAIN_DESK_URL, BRAINCHAIN_PAY_TO, BRAINCHAIN_PAYMENT_NETWORK, BRAINCHAIN_PAYMENT_ASSET, BRAINCHAIN_PAYMENT_RPC,
-  BRAINCHAIN_ESCROW_CONTRACT  Advanced overrides of the network preset.
+  BRAINCHAIN_ESCROW_CONTRACT, BRAINCHAIN_STAGED_CONTRACT
+                              Advanced overrides of the network preset.
 `;
 
 function fail(message: string): never {

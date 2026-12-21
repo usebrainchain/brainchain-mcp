@@ -1,6 +1,6 @@
 import { AUTH_CAPTURE_ESCROW_V1_1_ADDRESS, EIP3009_TOKEN_COLLECTOR_ADDRESS, type ClientEvmSigner } from "@x402/evm";
 import type { PaymentRequirements, SchemeNetworkClient } from "@x402/fetch";
-import { encodeAbiParameters, getAddress, isAddress, keccak256, parseAbiParameters, toHex, zeroAddress, type Hex } from "viem";
+import { concat, encodeAbiParameters, getAddress, isAddress, keccak256, parseAbiParameters, toHex, zeroAddress, type Hex } from "viem";
 
 /**
  * Tasks paid into escrow. The payment goes into the commerce-payments escrow on the paying chain, with BrainChain's
@@ -11,6 +11,10 @@ import { encodeAbiParameters, getAddress, isAddress, keccak256, parseAbiParamete
  * JudgedCapture reads the desk's terms from the payment's salt: the task, the bar and when the task's dispute and
  * appeal windows close. x402's own auth-capture client signs a random salt, which the desk refuses, so the terms are
  * signed here, after every one has been checked.
+ *
+ * A staged job is one payment for several tasks, held under BrainChain's StagedCapture on Base: each stage's amount
+ * goes to the desk when that stage's work is accepted, and the amounts of refused stages go back to the paying wallet
+ * once every stage is decided. Its salt is the hash of the plan, every stage's task, close and amount.
  */
 export const AUTH_CAPTURE = "auth-capture";
 
@@ -71,36 +75,87 @@ const RECEIVE_WITH_AUTHORIZATION = {
 const same = (a: unknown, b: string) => typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 const whole = (value: unknown, low: number, high: number): value is number => Number.isSafeInteger(value) && (value as number) >= low && (value as number) <= high;
 
-export interface Hold {
-  terms: Terms;
-  captureDeadline: number;
+/** What every escrow offer of the desk's names besides its terms: the token's signing domain and the fee. */
+interface Offered {
   name: string;
   version: string;
   feeReceiver: `0x${string}`;
   feeBps: { min: number; max: number };
 }
 
+export interface Hold extends Offered {
+  terms: Terms;
+  captureDeadline: number;
+}
+
 /**
- * The escrow terms in a desk's offer, or why this server will not sign them. The escrow and JudgedCapture enforce
- * what follows from these terms, so the checks here are on what they cannot see: that the payment goes into the
- * escrow BrainChain uses, under BrainChain's own contract, and that it cannot be held past a reasonable time.
+ * Why this server will not sign into the escrow an offer names, or what it names besides its terms. The checks are on
+ * what the escrow and BrainChain's contract cannot see: that the payment goes into the escrow BrainChain uses, under
+ * BrainChain's own contract, by transfer authorization.
  */
-export function holdOf(requirements: PaymentRequirements, operator: `0x${string}`, nowMs: number): Hold | string {
-  const extra = requirements.extra ?? {};
-  const { captureAuthorizer, authCaptureEscrow, assetTransferMethod, name, version, feeRecipient, minFeeBps, maxFeeBps, task, barBps, windowsClose, captureDeadline, refundDeadline } = extra;
+function offered(extra: Record<string, unknown>, operator: `0x${string}`): Offered | string {
+  const { captureAuthorizer, authCaptureEscrow, assetTransferMethod, name, version, feeRecipient, minFeeBps, maxFeeBps } = extra;
   if (!same(captureAuthorizer, operator)) return `The desk named ${String(captureAuthorizer)} to hold the payment, and this server pays only into escrow held by ${operator}.`;
   if (!same(authCaptureEscrow, AUTH_CAPTURE_ESCROW_V1_1_ADDRESS)) return `The desk named ${String(authCaptureEscrow)} as the escrow, not ${AUTH_CAPTURE_ESCROW_V1_1_ADDRESS}.`;
   if ((assetTransferMethod ?? "eip3009") !== "eip3009") return `The desk asked for the escrow payment by ${String(assetTransferMethod)}, and this server signs escrow payments by transfer authorization only.`;
   if (typeof name !== "string" || !name || typeof version !== "string" || !version) return "The desk's escrow offer did not name the token's signing domain.";
   if (typeof feeRecipient !== "string" || !isAddress(feeRecipient) || !whole(minFeeBps, 0, 10_000) || !whole(maxFeeBps, minFeeBps, 10_000)) return "The desk's escrow offer did not state its fee terms.";
+  return { name, version, feeReceiver: getAddress(feeRecipient), feeBps: { min: minFeeBps, max: maxFeeBps } };
+}
+
+/** Why a payment would wait too long for windows that close at `close`, or undefined when it would not. */
+function tooLong(close: number, now: number): string | undefined {
+  if (close <= now) return "The desk's escrow offer has windows that have already closed.";
+  if (close <= now + MAX_HOLD_DAYS * 86_400) return undefined;
+  return `The desk's escrow offer would hold the payment until ${new Date(close * 1000).toISOString()}, and this server lets a payment wait at most ${MAX_HOLD_DAYS} days for a task's windows to close.`;
+}
+
+/** Why a capture deadline does not follow from the last close, or undefined when it does. */
+const offDeadline = (extra: Record<string, unknown>, lastClose: number) =>
+  extra.captureDeadline !== lastClose + CAPTURE_MARGIN || extra.refundDeadline !== extra.captureDeadline ? "The desk's escrow offer has a capture deadline that does not follow from when the task's windows close." : undefined;
+
+/**
+ * The escrow terms in a desk's offer, or why this server will not sign them. The escrow and JudgedCapture enforce
+ * what follows from these terms, so the checks here are on what they cannot see, and that the payment cannot be held
+ * past a reasonable time.
+ */
+export function holdOf(requirements: PaymentRequirements, operator: `0x${string}`, nowMs: number): Hold | string {
+  const extra = requirements.extra ?? {};
+  const named = offered(extra, operator);
+  if (typeof named === "string") return named;
+  const { task, barBps, windowsClose, captureDeadline } = extra;
   if (typeof task !== "string" || !/^0x[0-9a-fA-F]{48}$/.test(task) || !whole(barBps, 1, 10_000) || !whole(windowsClose, 1, 2 ** 48 - 1)) return "The desk's escrow offer did not state the task, the bar and when its windows close.";
-  const now = Math.floor(nowMs / 1000);
-  if (windowsClose <= now) return "The desk's escrow offer has windows that have already closed.";
-  if (windowsClose > now + MAX_HOLD_DAYS * 86_400) {
-    return `The desk's escrow offer would hold the payment until ${new Date(windowsClose * 1000).toISOString()}, and this server lets a payment wait at most ${MAX_HOLD_DAYS} days for a task's windows to close.`;
-  }
-  if (captureDeadline !== windowsClose + CAPTURE_MARGIN || refundDeadline !== captureDeadline) return "The desk's escrow offer has a capture deadline that does not follow from when the task's windows close.";
-  return { terms: { task: task as Hex, barBps, windowsClose }, captureDeadline, name, version, feeReceiver: getAddress(feeRecipient), feeBps: { min: minFeeBps, max: maxFeeBps } };
+  const problem = tooLong(windowsClose, Math.floor(nowMs / 1000)) ?? offDeadline(extra, windowsClose);
+  if (problem) return problem;
+  return { ...named, terms: { task: task as Hex, barBps, windowsClose }, captureDeadline: captureDeadline as number };
+}
+
+/** Signs the payer's transfer authorization to the escrow's collector, for exactly the amount offered, under `salt`. */
+async function authorize(signer: ClientEvmSigner, requirements: PaymentRequirements, operator: `0x${string}`, named: Offered, salt: bigint, captureDeadline: number, nowMs: number) {
+  const chainId = Number(requirements.network.split(":")[1]);
+  const validBefore = Math.floor(nowMs / 1000) + requirements.maxTimeoutSeconds;
+  const info: PaymentInfo = {
+    operator: getAddress(operator),
+    payer: signer.address,
+    receiver: getAddress(requirements.payTo),
+    token: getAddress(requirements.asset),
+    maxAmount: BigInt(requirements.amount),
+    preApprovalExpiry: validBefore,
+    authorizationExpiry: captureDeadline,
+    refundExpiry: captureDeadline,
+    minFeeBps: named.feeBps.min,
+    maxFeeBps: named.feeBps.max,
+    feeReceiver: named.feeReceiver,
+    salt,
+  };
+  const authorization = { from: signer.address, to: EIP3009_TOKEN_COLLECTOR_ADDRESS, value: requirements.amount, validAfter: "0", validBefore: String(validBefore), nonce: nonceOf(info, chainId) };
+  const signature = await signer.signTypedData({
+    domain: { name: named.name, version: named.version, chainId, verifyingContract: info.token },
+    types: RECEIVE_WITH_AUTHORIZATION,
+    primaryType: "ReceiveWithAuthorization",
+    message: { ...authorization, value: BigInt(authorization.value), validAfter: 0n, validBefore: BigInt(validBefore) },
+  });
+  return { authorization, signature, salt: toHex(salt, { size: 32 }) };
 }
 
 /** An x402 client for tasks paid into escrow under `operator`, BrainChain's JudgedCapture on the paying chain. */
@@ -109,33 +164,87 @@ export function escrowScheme(signer: ClientEvmSigner, operator: `0x${string}`, n
     scheme: AUTH_CAPTURE,
     async createPaymentPayload(x402Version, requirements) {
       if (x402Version !== 2) throw new Error(`The desk offered escrow under x402 version ${x402Version}, and this server pays into escrow under version 2 only.`);
-      const hold = holdOf(requirements, operator, now());
+      const at = now();
+      const hold = holdOf(requirements, operator, at);
       if (typeof hold === "string") throw new Error(hold);
-      const chainId = Number(requirements.network.split(":")[1]);
-      const validBefore = Math.floor(now() / 1000) + requirements.maxTimeoutSeconds;
-      const salt = saltOf(hold.terms);
-      const info: PaymentInfo = {
-        operator: getAddress(operator),
-        payer: signer.address,
-        receiver: getAddress(requirements.payTo),
-        token: getAddress(requirements.asset),
-        maxAmount: BigInt(requirements.amount),
-        preApprovalExpiry: validBefore,
-        authorizationExpiry: hold.captureDeadline,
-        refundExpiry: hold.captureDeadline,
-        minFeeBps: hold.feeBps.min,
-        maxFeeBps: hold.feeBps.max,
-        feeReceiver: hold.feeReceiver,
-        salt,
-      };
-      const authorization = { from: signer.address, to: EIP3009_TOKEN_COLLECTOR_ADDRESS, value: requirements.amount, validAfter: "0", validBefore: String(validBefore), nonce: nonceOf(info, chainId) };
-      const signature = await signer.signTypedData({
-        domain: { name: hold.name, version: hold.version, chainId, verifyingContract: info.token },
-        types: RECEIVE_WITH_AUTHORIZATION,
-        primaryType: "ReceiveWithAuthorization",
-        message: { ...authorization, value: BigInt(authorization.value), validAfter: 0n, validBefore: BigInt(validBefore) },
-      });
-      return { x402Version, payload: { authorization, signature, salt: toHex(salt, { size: 32 }) } };
+      return { x402Version, payload: await authorize(signer, requirements, operator, hold, saltOf(hold.terms), hold.captureDeadline, at) };
+    },
+  };
+}
+
+/** StagedCapture's MAX_STAGES. A staged job has at least two: a single task is posted on its own. */
+export const MAX_STAGES = 16;
+
+/** One stage of a staged job, as StagedCapture keeps it: its task, when its windows close, and what it pays. */
+export interface Stage {
+  /** bytes24. */
+  task: Hex;
+  windowsClose: number;
+  amount: bigint;
+}
+
+/** What the payer of a staged job signs: the bar every stage is held to, and the stages. Its hash is the salt. */
+export interface Plan {
+  barBps: number;
+  stages: Stage[];
+}
+
+const [stagesParameter] = parseAbiParameters("(bytes24 task, uint48 windowsClose, uint120 amount)[]");
+
+/** StagedCapture's saltOf: the plan's hash. */
+export const planSalt = (plan: Plan): bigint => BigInt(keccak256(encodeAbiParameters([{ type: "uint16" }, stagesParameter], [plan.barBps, plan.stages])));
+
+/** The desk's id for one stage's order: the job's id, the hash of the signed payment, then the stage's index, hashed. */
+export const stageOrder = (job: Hex, index: number): Hex => keccak256(concat([job, toHex(index, { size: 1 })]));
+
+export interface StagedHold extends Offered {
+  plan: Plan;
+  captureDeadline: number;
+}
+
+/**
+ * The plan in a desk's staged offer for `count` stages, or why this server will not sign it. StagedCapture holds the
+ * payment to the plan registered under its hash, so the checks here are what it cannot know: that the plan has one
+ * stage for each brief sent, at no more than `perStage` each, adding up to the amount signed, and that no stage's
+ * payment waits past a reasonable time.
+ */
+export function planOf(requirements: PaymentRequirements, operator: `0x${string}`, count: number, perStage: bigint, nowMs: number): StagedHold | string {
+  const extra = requirements.extra ?? {};
+  const named = offered(extra, operator);
+  if (typeof named === "string") return named;
+  const { barBps, stages, captureDeadline } = extra;
+  if (!whole(barBps, 1, 10_000) || !Array.isArray(stages)) return "The desk's staged offer did not state the bar and the stages.";
+  if (stages.length !== count) return `The desk's staged offer has ${stages.length} stages, and this job has ${count}.`;
+  const now = Math.floor(nowMs / 1000);
+  const plan: Plan = { barBps, stages: [] };
+  for (const [i, stage] of (stages as unknown[]).entries()) {
+    const { task, windowsClose, amount } = (stage ?? {}) as Record<string, unknown>;
+    if (typeof task !== "string" || !/^0x[0-9a-fA-F]{48}$/.test(task) || !whole(windowsClose, 1, 2 ** 48 - 1) || typeof amount !== "string" || !/^[1-9]\d{0,35}$/.test(amount)) {
+      return `The desk's staged offer did not state stage ${i + 1}'s task, when its windows close and what it pays.`;
+    }
+    if (BigInt(amount) > perStage) return `The desk's staged offer asks ${amount} for stage ${i + 1}, and this server pays at most ${perStage} a stage.`;
+    const problem = tooLong(windowsClose, now);
+    if (problem) return problem;
+    plan.stages.push({ task: task as Hex, windowsClose, amount: BigInt(amount) });
+  }
+  if (new Set(plan.stages.map((s) => s.task.toLowerCase())).size !== count) return "The desk's staged offer names one task for two stages.";
+  const total = plan.stages.reduce((sum, s) => sum + s.amount, 0n);
+  if (total !== BigInt(requirements.amount)) return `The desk's staged offer asks ${requirements.amount} in all, and its stages add up to ${total}.`;
+  const problem = offDeadline(extra, Math.max(...plan.stages.map((s) => s.windowsClose)));
+  if (problem) return problem;
+  return { ...named, plan, captureDeadline: captureDeadline as number };
+}
+
+/** An x402 client for a staged job of `count` stages, its one payment held under `operator`, BrainChain's StagedCapture. */
+export function stagedScheme(signer: ClientEvmSigner, operator: `0x${string}`, count: number, perStage: bigint, now = () => Date.now()): SchemeNetworkClient {
+  return {
+    scheme: AUTH_CAPTURE,
+    async createPaymentPayload(x402Version, requirements) {
+      if (x402Version !== 2) throw new Error(`The desk offered escrow under x402 version ${x402Version}, and this server pays into escrow under version 2 only.`);
+      const at = now();
+      const hold = planOf(requirements, operator, count, perStage, at);
+      if (typeof hold === "string") throw new Error(hold);
+      return { x402Version, payload: await authorize(signer, requirements, operator, hold, planSalt(hold.plan), hold.captureDeadline, at) };
     },
   };
 }
@@ -143,7 +252,9 @@ export function escrowScheme(signer: ClientEvmSigner, operator: `0x${string}`, n
 /** What a task's reply says of a payment signed into escrow, read back from the offer it was signed for. */
 export function heldIn(signed: { accepted?: PaymentRequirements } | undefined): Record<string, unknown> | undefined {
   const extra = signed?.accepted?.scheme === AUTH_CAPTURE ? signed.accepted.extra : undefined;
-  if (!extra || typeof extra.windowsClose !== "number" || typeof extra.captureDeadline !== "number") return undefined;
+  // A staged job's windows close stage by stage; the payment waits for the last.
+  const closes = Array.isArray(extra?.stages) ? (extra.stages as { windowsClose?: unknown }[]).map((s) => s.windowsClose) : [extra?.windowsClose];
+  if (!extra || !closes.every((close) => typeof close === "number") || typeof extra.captureDeadline !== "number") return undefined;
   const at = (seconds: number) => new Date(seconds * 1000).toISOString();
-  return { contract: extra.captureAuthorizer, barBps: extra.barBps, windowsClose: at(extra.windowsClose), captureDeadline: at(extra.captureDeadline) };
+  return { contract: extra.captureAuthorizer, barBps: extra.barBps, windowsClose: at(Math.max(...(closes as number[]))), captureDeadline: at(extra.captureDeadline) };
 }

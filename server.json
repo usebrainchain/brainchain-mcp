@@ -173,6 +173,12 @@
           "description": "Advanced: the contract that holds a task's payment in escrow, in place of BrainChain's own on the paying chain. A custom desk with BRAINCHAIN_ESCROW on needs its own.",
           "isRequired": false,
           "format": "string"
+        },
+        {
+          "name": "BRAINCHAIN_STAGED_CONTRACT",
+          "description": "Advanced: the contract that holds a staged job's payment in escrow on Base, in place of BrainChain's own. A custom desk needs its own for staged jobs.",
+          "isRequired": false,
+          "format": "string"
         }
       ]
     }
