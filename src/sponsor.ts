@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { expandHome, PRICE, REPOST_AFTER_MINUTES, resolveConfig, type Config } from "./config.js";
+import { guardKey } from "./credentials.js";
 import { FREE } from "./free.js";
 import { canonicalStringify, createDesk, firstLine, NoGrade, PaymentRefused, type Signer } from "./payments.js";
 import { answer, signedIn, type Answer, type GitHubAccount } from "./signin.js";
@@ -312,6 +313,7 @@ export function sponsorFrom(env: Record<string, string | undefined>, dir: string
   }
   if (!/^[0-9a-f]{64}$/i.test(key)) throw new Error("BRAINCHAIN_SPONSOR_KEY_FILE must hold only a private key, 64 hex characters with or without 0x.");
   const signer = privateKeyToAccount(`0x${key}`);
+  guardKey(key);
   const caps = freeCaps(env);
   const config = sponsorConfig(env.BRAINCHAIN_NETWORK?.trim() || undefined, dir, caps);
   const today = new Date((options.now ?? Date.now)()).toISOString().slice(0, 10);
