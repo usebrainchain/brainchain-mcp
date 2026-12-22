@@ -1,4 +1,4 @@
-import { getAddress, keccak256, recoverTypedDataAddress, toBytes, type Address, type Hex } from "viem";
+import { getAddress, keccak256, recoverTypedDataAddress, slice, toBytes, zeroAddress, type Address, type Hex } from "viem";
 
 /** How the mock's Jev grades a paid request. */
 export interface MockGrade {
@@ -20,7 +20,14 @@ export interface MockOptions {
   refuse?: string;
   /** How long a payment authorization may last. */
   maxTimeoutSeconds?: number;
+  /** BrainChain's JudgedCapture, where the mock gives terms for payments held under it. */
+  contract?: Address;
+  /** Why a grade that names a held payment is turned away before payment, as a status and a body. */
+  unjudged?: (request: Record<string, unknown>) => { status: number; body: Record<string, unknown> } | undefined;
 }
+
+/** The task that stands for a set of terms: the first 24 bytes of their hash as canonical JSON. */
+export const taskOf = (terms: unknown): Hex => slice(keccak256(toBytes(canonical(terms))), 0, 24);
 
 interface Payment {
   x402Version: number;
@@ -122,6 +129,10 @@ export function mockBrainChain(options: MockOptions) {
       if (grade.polls > 0) grade.polls--;
       return json(view(id, false));
     }
+    if (request.method === "POST" && url.pathname === "/x402/grades/terms" && options.contract) {
+      const extra = { ...DOMAIN, captureAuthorizer: options.contract, feeRecipient: zeroAddress, minFeeBps: 0, maxFeeBps: 0, barBps: 7_000, task: taskOf(await request.json()) };
+      return json({ task: extra.task, accepts: [{ scheme: "auth-capture", network: options.network, asset: options.asset, extra }] });
+    }
     const route = url.pathname.match(/^\/x402\/grades(?:\/for\/([^/]+))?$/);
     if (request.method !== "POST" || !route) return json({ error: "No such route." }, 404);
     const partner = route[1] === undefined ? undefined : options.partners?.[route[1]];
@@ -131,6 +142,8 @@ export function mockBrainChain(options: MockOptions) {
     const text = await request.clone().text();
     const body = (await request.json().catch(() => undefined)) as Record<string, unknown> | undefined;
     if (typeof body?.brief !== "string" || typeof body.result !== "string") return json({ error: "Send a JSON object with brief and result." }, 400);
+    const turnedAway = body.agreement ? options.unjudged?.(body) : undefined;
+    if (turnedAway) return json(turnedAway.body, turnedAway.status);
     const header = request.headers.get("payment-signature");
     if (!header) return offer(url, price);
     payments.push({ header, body: text });

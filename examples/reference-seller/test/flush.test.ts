@@ -25,6 +25,9 @@ const judge: Judge = {
   },
   read: async () => Promise.reject(new Error("a paid grade is never read here")),
   lapsed: async () => false,
+  terms: async () => Promise.reject(new Error("no order here is paid up front")),
+  room: async () => true,
+  leaks: () => false,
 };
 
 describe("flushing a seller", () => {

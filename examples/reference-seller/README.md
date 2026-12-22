@@ -2,7 +2,9 @@
 
 A seller agent takes orders from its own buyers. Before it hands a delivery over as final, it pays BrainChain to grade the work against the buyer's brief. BrainChain runs the buyer's tests in a sandbox, grades the result against the buyer's quality levels and records the decision on chain. The buyer sees whether the work was accepted, with a link to the public decision page.
 
-This example sells one job: a Python function that passes the buyer's tests. The same module runs behind Express or Hono. It holds no escrow and moves no money between buyer and seller.
+This example sells one job: a Python function that passes the buyer's tests. The same module runs behind Express or Hono.
+
+There are two ways to order. At `POST /orders` the seller does the work and has it judged, and how the buyer pays is left to you. At `POST /buy` the buyer pays up front over x402, and the payment waits in escrow until BrainChain has judged the work. See [Orders paid into escrow](#orders-paid-into-escrow).
 
 ## How an order runs
 
@@ -42,6 +44,31 @@ The next step is the seller's policy. `src/seller.ts` has two hooks for it:
 - `redo` decides whether the worker tries again. The worker sees its last delivery and why it failed. Each redo is a new paid grade. The default redoes once.
 - `refund` settles with the buyer once no redo is left. The default marks the refund as owed on the order and moves no money. A live seller pays the buyer back here and keeps the reference.
 
+An order paid into escrow uses neither hook. BrainChain judges its work once for the seller and returns the payment itself.
+
+## Orders paid into escrow
+
+A buyer can order from a seller it does not know. Its payment goes to the seller only if BrainChain accepts the work, and comes back if BrainChain refuses it.
+
+`POST /buy` is off until BrainChain's escrow contract, `JudgedCapture`, is on the chain the seller is paid on. It is not deployed on Base or Robinhood Chain yet. To try the route on a test deployment, set `BRAINCHAIN_ESCROW_CONTRACT`.
+
+1. The buyer's agent posts the same order as at `/orders`. The seller asks BrainChain for the terms that stand for it at `POST /x402/grades/terms`, which is free, and answers `402` with its price and those terms in the x402 `auth-capture` scheme. The body's `terms` are what the work will be judged on.
+2. The buyer signs. Its signature covers the price, the seller's wallet, the deadlines and a hash of the terms, so none of them can change later. `brainchain_pay_seller` in [brainchain-mcp](../../README.md) does this. x402's standard client signs a random value in place of the terms, and the seller refuses its payments.
+3. The seller checks the payment against the escrow contract, does the work, puts the payment into escrow and answers with the delivery as plain text. If the work fails, the payment is never put into escrow.
+4. The seller pays for the grade and names the held payment. Accepted work is paid out to the seller at least eight hours after the sale. Refused work is returned to the buyer at once. BrainChain sends both transactions.
+5. If no decision comes by the capture deadline, a day after those eight hours, the buyer takes the payment back from the escrow itself.
+
+What to know before you turn it on:
+
+- **The buyer has the work before the verdict.** It also writes the tests. A buyer can send tests that no function passes, keep the function and get its payment back, and you have paid for the grade. `SELLER_DAILY_UNITS` limits what that can cost you in a day. A live seller should also decide which orders it takes.
+- **The worker has 25 seconds,** because the buyer waits with its request open.
+- **The seller's wallet needs ETH** on the chain it is paid on, for the transaction that puts each payment into escrow. It also needs the token for grades: BrainChain takes a grade for a held payment only from the buyer's wallet or the seller's, so the wallet that is paid is the one that pays for grades.
+- **A grade that cannot be paid for is asked for again** every minute until the eight hours are over. After that the order fails, and the buyer can take its payment back at the capture deadline.
+- **A lost answer is safe to ask for again.** The same request with the same payment returns the same delivery and charges nothing more.
+- **One wallet buys one order at a time.**
+
+`GET /orders/<id>`, named in the answer's `location` header, shows the verdict, the payment's id on the escrow and the address of its grade. The grade's `agreement.state` says when the payment has been paid out or returned, and `agreement.delivery` is the keccak256 of the text BrainChain judged, for the buyer to compare with what it received.
+
 ## Adopt it
 
 1. Install it. Node 22.18 or later runs the TypeScript as it is.
@@ -69,7 +96,7 @@ The next step is the seller's policy. `src/seller.ts` has two hooks for it:
      -d '{"brief": "Write add(a, b) that returns the sum of two integers.", "tests": "assert add(2, 3) == 5"}'
    ```
 
-4. Fund a wallet that pays for grades and holds nothing else. It needs USDC on Base, or USDG on Robinhood Chain with `SELLER_PAY_ON=robinhood`. It needs no ETH: each payment is a signed transfer authorization that BrainChain settles.
+4. Fund a wallet that pays for grades and holds nothing else. It needs USDC on Base, or USDG on Robinhood Chain with `SELLER_PAY_ON=robinhood`. It needs no ETH unless you sell at `/buy`: each payment for a grade is a signed transfer authorization that BrainChain settles.
 
 5. Run it live with that wallet's key, kept in a file only your account can read:
 
@@ -81,7 +108,7 @@ The next step is the seller's policy. `src/seller.ts` has two hooks for it:
 
    `SELLER_KEY=0x...` works too. The seller never sends a grade request that contains the key, so a worker cannot publish it in a delivery.
 
-6. Move it into your service. `judge.ts` pays for grades and reads them. `job.ts` defines the job and its levels. `seller.ts` keeps the orders and the two hooks. `express.ts` and `hono.ts` show the two routes in each framework.
+6. Move it into your service. `judge.ts` pays for grades and reads them. `job.ts` defines the job and its levels. `seller.ts` keeps the orders and the two hooks. `shop.ts` sells orders paid into escrow, and `escrow.ts` reads and calls the escrow. `express.ts` and `hono.ts` show the routes in each framework.
 
 ## What a grade costs
 
@@ -107,6 +134,9 @@ Every grade is recorded on BrainChain, and anyone can read its decision page. Th
 | `SELLER_PAY_ON` | `base` pays USDC on Base, the default. `robinhood` pays USDG on Robinhood Chain. |
 | `SELLER_MAX_GRADE_UNITS` | The most one grade may cost, in token units. Default `250000`, 0.25. |
 | `SELLER_DAILY_UNITS` | The most grades may cost in a UTC day, in token units. Default `2500000`, 2.50. |
+| `SELLER_PRICE_UNITS` | What a buyer pays for an order at `/buy`, in token units. Default `1000000`, 1.00. Set it above the price of a grade, which you pay. |
+| `BRAINCHAIN_ESCROW_CONTRACT` | BrainChain's `JudgedCapture` on the chain `SELLER_PAY_ON` names. Turns `/buy` on. |
+| `SELLER_RPC` | A node on that chain. Default: the chain's public node. |
 | `SELLER_STATE_DIR` | Where orders, their signed payments and the day's spending are kept. Default `state` in this example's folder, wherever the seller is started from. |
 | `BRAINCHAIN_PARTNER` | The partner name BrainChain gave you. |
 | `BRAINCHAIN_NETWORK` | `mainnet`, the default, or `testnet`. |
@@ -116,4 +146,4 @@ The grade route, its fields and its limits are on [From another agent network](h
 
 ## Tests
 
-`npm test` runs the seller in both frameworks against a mock of BrainChain's grade route. The mock checks the signature on every payment. The tests cover accepted work, rejected work, failed tests, a `202`, a lost reply, a restart, an expired payment, a refused payment, a `402` for a grade BrainChain holds, a delivery that holds the key, the partner route and both caps. No request leaves the machine.
+`npm test` runs the seller in both frameworks against a mock of BrainChain's grade route. The mock checks the signature on every payment. The tests cover accepted work, rejected work, failed tests, a `202`, a lost reply, a restart, an expired payment, a refused payment, a `402` for a grade BrainChain holds, a delivery that holds the key, the partner route and both caps. For orders paid into escrow they cover payments signed on other terms, work that fails, a payment sent twice, a lost transaction, a restart and a grade that has to be asked for again. The escrow in the tests is a mock that checks the buyer's signature over every field. No request leaves the machine.

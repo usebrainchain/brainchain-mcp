@@ -1,4 +1,4 @@
-import type { GradeRequest, Verdict } from "./judge.ts";
+import type { GradeRequest, Terms, Verdict } from "./judge.ts";
 
 /** The one job this seller sells. */
 export const JOB = {
@@ -63,13 +63,15 @@ export function deliverable(output: string): string {
   return /```python\b/.test(text) ? text : `\`\`\`python\n${text}\n\`\`\``;
 }
 
-export function gradeRequest(order: OrderRequest, delivery: string): GradeRequest {
+/** What the work is judged against. A buyer that pays into escrow signs a hash of exactly this. */
+export function terms(order: OrderRequest): Terms {
   return {
     title: order.title ?? JOB.title,
     brief: order.brief,
     levels: order.levels,
     pass: order.pass,
-    result: delivery,
     checks: { language: "python", code: order.tests },
   };
 }
+
+export const gradeRequest = (order: OrderRequest, delivery: string, agreement?: GradeRequest["agreement"]): GradeRequest => ({ ...terms(order), result: delivery, ...(agreement ? { agreement } : {}) });

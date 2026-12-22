@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
+import type { Escrow, Payment } from "./escrow.ts";
 import { readJson, writeJson } from "./files.ts";
 import { deliverable, gradeRequest, JOB, prompt, type OrderRequest } from "./job.ts";
-import { Unanswered, type Judge, type Paid, type Signed, type Verdict } from "./judge.ts";
+import { Unanswered, Uncharged, type Judge, type Paid, type Signed, type Verdict } from "./judge.ts";
 
-export type OrderState = "working" | "grading" | "accepted" | "not accepted" | "failed" | "dry";
+export type OrderState = "holding" | "working" | "grading" | "accepted" | "not accepted" | "failed" | "dry";
 
 export interface Attempt {
   delivery: string;
@@ -22,6 +24,8 @@ export interface Order {
   state: OrderState;
   request: OrderRequest;
   attempts: Attempt[];
+  /** The buyer's payment in escrow, for an order it paid for up front. BrainChain's grade pays it out or returns it. */
+  payment?: Payment;
   /** What became of the buyer's payment for work that was not accepted, as the refund hook records it. */
   refund?: string;
   reason?: string;
@@ -47,6 +51,12 @@ export const DEFAULT_POLICY: Policy = {
 export interface Seller {
   order(request: OrderRequest): Promise<{ order: string } & Record<string, unknown>>;
   view(id: string): ({ order: string } & Record<string, unknown>) | undefined;
+  /** Takes a finished order whose payment has been checked, puts the payment into escrow and has the work graded. Returns the order's id. */
+  sell(request: OrderRequest, delivery: string, payment: Payment): Promise<string>;
+  /** Resolves once the escrow holds an order's payment, or to false when the order failed first. */
+  held(id: string): Promise<boolean>;
+  /** The order a buyer's signed payment already bought. */
+  sale(signature: string): { order: string; payment: Payment; delivery: string } | undefined;
   /** Resolves once every order record being written is on disk. Call it before the folder is removed or the process stops. */
   flush(): Promise<void>;
 }
@@ -65,10 +75,14 @@ function view(order: Order) {
     state: order.state,
     ...(order.state === "accepted" && last ? { delivery: last.delivery } : {}),
     ...(judged.length ? { judged } : {}),
+    ...(order.payment ? { payment: { id: order.payment.id, contract: order.payment.info.operator, ...(last?.paid ? { grade: last.paid.status } : {}) } } : {}),
     ...(order.refund ? { refund: order.refund } : {}),
     ...(order.reason ? { reason: order.reason } : {}),
   };
 }
+
+/** The payment can no longer be held. */
+class Gone extends Error {}
 
 export async function createSeller(options: {
   dir: string;
@@ -76,15 +90,22 @@ export async function createSeller(options: {
   /** The seller's worker: takes the job as text and returns the delivery. */
   work: (prompt: string) => Promise<string>;
   policy?: Policy;
+  /** Where buyers' payments are held, for a seller that takes them. */
+  escrow?: Escrow;
   log?: (line: string) => void;
   /** How long an order waits before it sends a payment BrainChain did not answer again. */
   retryMs?: number;
 }): Promise<Seller> {
-  const { judge, work, policy = DEFAULT_POLICY, log = console.error, retryMs = 60_000 } = options;
+  const { judge, work, escrow, policy = DEFAULT_POLICY, log = console.error, retryMs = 60_000 } = options;
   const dir = join(options.dir, "orders");
   const orders = new Map<string, Order>();
   // An order's state changes in memory first, so a reader can see it settled while its record is still being written.
   const writing = new Set<Promise<void>>();
+  const waiting = new Map<string, ((held: boolean) => void)[]>();
+  const settle = (order: Order, held: boolean) => {
+    for (const resolve of waiting.get(order.id) ?? []) resolve(held);
+    waiting.delete(order.id);
+  };
   const save = (order: Order) => {
     const write = writeJson(join(dir, `${order.id}.json`), order);
     writing.add(write);
@@ -92,6 +113,29 @@ export async function createSeller(options: {
     write.then(done, done);
     return write;
   };
+
+  /** The authorization works once, so sending it again after a lost answer cannot charge the buyer twice. */
+  async function hold(order: Order, payment: Payment): Promise<void> {
+    if (!escrow) throw new Error("This seller no longer takes payments into escrow.");
+    for (;;) {
+      try {
+        const state = await escrow.state(payment);
+        if (state === "held") break;
+        if (state === "gone") throw new Gone("The payment has already left the escrow.");
+        if (Date.now() / 1000 > payment.info.preApprovalExpiry + 60) throw new Gone("The payment expired before it reached the escrow. Nothing was charged.");
+        payment.tx = await escrow.hold(payment);
+        break;
+      } catch (error) {
+        if (error instanceof Gone) throw error;
+        log(`order ${order.id}: the payment is not in escrow yet (${error instanceof Error ? error.message : error}). Trying again in ${retryMs / 1000} s.`);
+        await sleep(retryMs);
+      }
+    }
+    payment.held = true;
+    order.state = "grading";
+    await save(order);
+    settle(order, true);
+  }
 
   async function deliver(order: Order, last?: Attempt): Promise<Attempt> {
     order.state = "working";
@@ -112,8 +156,17 @@ export async function createSeller(options: {
       delete attempt.signed;
     }
     if (!attempt.signed) {
-      const signed = await judge.sign(gradeRequest(order.request, attempt.delivery));
+      const { payment } = order;
+      const agreement = payment && { chain: payment.chain, contract: payment.info.operator, payment: payment.info };
+      const signed = await judge.sign(gradeRequest(order.request, attempt.delivery, agreement)).catch((error: unknown) => {
+        throw payment && error instanceof Error ? new Uncharged(error.message) : error;
+      });
       if (!signed) return undefined;
+      if ("status" in signed) {
+        attempt.paid = signed;
+        await save(order);
+        return judge.read(signed);
+      }
       attempt.signed = signed;
       await save(order);
     }
@@ -124,6 +177,7 @@ export async function createSeller(options: {
   }
 
   async function run(order: Order): Promise<void> {
+    if (order.payment && order.state === "holding") await hold(order, order.payment);
     for (;;) {
       const last = order.attempts.at(-1);
       const attempt = last && !last.verdict ? last : await deliver(order, last);
@@ -137,6 +191,12 @@ export async function createSeller(options: {
       attempt.verdict = verdict;
       if (verdict.accepted) {
         order.state = "accepted";
+        return save(order);
+      }
+      // BrainChain grades a payment's work once for each party, and returns the payment itself.
+      if (order.payment) {
+        order.state = "not accepted";
+        order.refund = "BrainChain returns it from escrow";
         return save(order);
       }
       if (policy.redo(order)) continue;
@@ -153,10 +213,21 @@ export async function createSeller(options: {
         setTimeout(() => start(order), retryMs);
         return;
       }
+      // Without a grade the seller is never paid, so a grade that was not charged for is asked for until it could no
+      // longer decide the payment in time.
+      const attempt = order.attempts.at(-1);
+      if (error instanceof Uncharged && attempt && order.payment && Date.now() / 1000 < order.payment.windowsClose) {
+        log(`order ${order.id}: ${error.message} Asking for the grade again in ${retryMs / 1000} s.`);
+        delete attempt.signed;
+        delete attempt.paid;
+        setTimeout(() => start(order), retryMs);
+        return;
+      }
       order.state = "failed";
       order.reason = error instanceof Error ? error.message : String(error);
       log(`order ${order.id} failed: ${order.reason}`);
       await save(order);
+      settle(order, false);
     });
   }
 
@@ -168,7 +239,7 @@ export async function createSeller(options: {
   }
   // An order the last run left open picks up where it stopped: a grade it paid for is read, and a payment it signed is
   // sent again as it was.
-  for (const order of orders.values()) if (order.state === "working" || order.state === "grading") start(order);
+  for (const order of orders.values()) if (order.state === "holding" || order.state === "working" || order.state === "grading") start(order);
 
   return {
     async order(request) {
@@ -177,6 +248,24 @@ export async function createSeller(options: {
       await save(order);
       start(order);
       return view(order);
+    },
+    async sell(request, delivery, payment) {
+      const order: Order = { id: randomUUID(), createdAt: new Date().toISOString(), state: "holding", request, attempts: [{ delivery }], payment };
+      orders.set(order.id, order);
+      await save(order);
+      start(order);
+      return order.id;
+    },
+    held(id) {
+      const order = orders.get(id);
+      if (!order) return Promise.resolve(false);
+      if (order.state === "holding") return new Promise((resolve) => waiting.set(id, [...(waiting.get(id) ?? []), resolve]));
+      // A failed order's payment may be in escrow all the same: it is the grade that failed.
+      return Promise.resolve(order.payment?.held === true);
+    },
+    sale(signature) {
+      const order = [...orders.values()].find((o) => o.payment?.signature.toLowerCase() === signature.toLowerCase());
+      return order?.payment && { order: order.id, payment: order.payment, delivery: order.attempts[0]!.delivery };
     },
     view(id) {
       const order = orders.get(id);

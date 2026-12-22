@@ -2,8 +2,9 @@ import express, { type ErrorRequestHandler, type Express } from "express";
 
 import { parseOrder, UNREADABLE } from "./job.ts";
 import type { Seller } from "./seller.ts";
+import type { Shop } from "./shop.ts";
 
-export function expressApp(seller: Seller): Express {
+export function expressApp(seller: Seller, shop?: Shop): Express {
   const app = express();
   app.disable("x-powered-by");
   app.use(express.json({ limit: "256kb" }));
@@ -20,6 +21,13 @@ export function expressApp(seller: Seller): Express {
     if (!order) return void res.status(404).json({ error: "No order with that id." });
     res.json(order);
   });
+
+  if (shop) {
+    app.post("/buy", async (req, res) => {
+      const { status, headers, body } = await shop.buy(req.body, req.get("payment-signature"), `${req.protocol}://${req.get("host")}${req.originalUrl}`);
+      res.status(status).set(headers).send(body);
+    });
+  }
 
   const unreadable: ErrorRequestHandler = (error: { status?: number }, _req, res, next) => {
     if (res.headersSent || error.status === undefined || error.status >= 500) return next(error);

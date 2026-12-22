@@ -16,6 +16,7 @@ export function createSpend(file: string, daily: bigint) {
   const save = (units: bigint) => writeJson(file, { day: today(), units: units.toString() });
 
   return {
+    room: (units: bigint) => serial(async () => (await spent()) + units <= daily),
     /** Counts `units` against today before anything is signed. Returns what today already holds when that would pass the cap. */
     take: (units: bigint) =>
       serial(async () => {

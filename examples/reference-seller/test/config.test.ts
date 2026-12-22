@@ -44,6 +44,15 @@ describe("settings", () => {
     });
   });
 
+  it("sells into escrow only under a contract it is given, on the chain it is paid on", () => {
+    expect(loadSettings(ENV, false)).not.toHaveProperty("sales");
+    const contract = "0x00000000000000000000000000000000000c0de1";
+    expect(loadSettings({ ...ENV, BRAINCHAIN_ESCROW_CONTRACT: contract }, false)).toMatchObject({ sales: { contract, rpc: "https://mainnet.base.org", price: 1_000_000n } });
+    expect(loadSettings({ ...ENV, BRAINCHAIN_ESCROW_CONTRACT: contract, SELLER_PAY_ON: "robinhood", SELLER_PRICE_UNITS: "2500000", SELLER_RPC: "http://127.0.0.1:8545" }, false)).toMatchObject({
+      sales: { contract, rpc: "http://127.0.0.1:8545", price: 2_500_000n },
+    });
+  });
+
   it("needs no key for a dry run, and never pays in one", () => {
     expect(loadSettings({ SELLER_WORKER: "claude -p" }, true)).toMatchObject({ judge: { url: "https://brain.usebrainchain.com" } });
     expect(loadSettings(ENV, true)).not.toHaveProperty("judge.key");
@@ -56,6 +65,10 @@ describe("settings", () => {
     [{ BRAINCHAIN_PARTNER: "Acme Corp" }, /^BRAINCHAIN_PARTNER is the partner name/],
     [{ SELLER_MAX_GRADE_UNITS: "0.25" }, /^SELLER_MAX_GRADE_UNITS is the most one grade may cost/],
     [{ SELLER_PAY_ON: "solana" }, /^SELLER_PAY_ON is base/],
+    [{ SELLER_PRICE_UNITS: "0" }, /^SELLER_PRICE_UNITS is what a buyer pays/],
+    [{ BRAINCHAIN_ESCROW_CONTRACT: "0x1234" }, /^BRAINCHAIN_ESCROW_CONTRACT is the address/],
+    [{ SELLER_RPC: "mainnet.base.org" }, /^SELLER_RPC is the http or https address/],
+    [{ SELLER_RPC: "ws://localhost:8545" }, /^SELLER_RPC is the http or https address/],
   ])("refuses %o", (change, message) => {
     expect(loadSettings({ ...ENV, ...change }, false)).toMatch(message);
   });
