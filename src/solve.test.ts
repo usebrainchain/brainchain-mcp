@@ -1,3 +1,9 @@
+import { linkSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { english, generateMnemonic, generatePrivateKey } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
 
 import { MAX_PROOF_BYTES } from "./attempts.js";
@@ -379,6 +385,65 @@ describe("Lean problems", () => {
     const closed = leanWorld({ board: leanBoard(false), reply: leanGraded(true, ACCEPTED) });
     expect(await runSolve(["collatz-conjecture", "Collatz.lean"], closed.solve)).toBe(0);
     expect(closed.lines.at(-1)).toBe("Bounties are not open, so no bounty is paid for this proof.");
+  });
+
+  it("never reads a key file, a file that links to one or sits with keys, or a file that is not Lean, and never sends key material", async () => {
+    const home = mkdtempSync(join(tmpdir(), "solve-home-"));
+    const work = mkdtempSync(join(tmpdir(), "solve-work-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    try {
+      const key = generatePrivateKey();
+      mkdirSync(join(home, ".brainchain"), { mode: 0o700 });
+      const payer = join(home, ".brainchain", "payer.key");
+      writeFileSync(payer, `${key}\n`, { mode: 0o600 });
+      const at = (name: string, text = FILE) => (writeFileSync(join(work, name), text), join(work, name));
+      const { symlinkSync } = await import("node:fs");
+      symlinkSync(payer, join(work, "Proof.lean"));
+      linkSync(payer, join(work, "Hard.lean"));
+      mkdirSync(join(home, ".ssh"));
+      writeFileSync(join(home, ".ssh", "Id.lean"), FILE);
+      mkdirSync(join(work, "Dir.lean"));
+      const wallet = at("wallet.key", key.slice(2));
+      const env = { BRAINCHAIN_PAYER_KEY_FILE: wallet };
+      const keyFile = (what: string) => new RegExp(`which is ${what.replace(/[.~]/g, "\\$&")}\\. brainchain-mcp never sends a key file, so nothing was read or sent\\.$`);
+      const keyFolder = (folder: string) => new RegExp(`which is inside ${folder.replace(/[.~]/g, "\\$&")}, where keys and settings are kept\\. brainchain-mcp reads no file there, so nothing was read or sent\\.$`);
+      const send = (problem: string, file: string) => {
+        const w = leanWorld({ reply: leanGraded(true, ACCEPTED) });
+        const solve = { ...w.solve, env, read: (path: string) => readFile(path) };
+        return { w, done: runSolve([problem, file], solve) };
+      };
+      for (const [problem, file, why] of [
+        ["collatz-conjecture", "~/.brainchain/payer.key", keyFile("the key file ~/.brainchain/payer.key")],
+        ["collatz-conjecture", payer, keyFile("the key file ~/.brainchain/payer.key")],
+        ["collatz-conjecture", join(work, "Proof.lean"), keyFile("the key file ~/.brainchain/payer.key")],
+        ["collatz-conjecture", join(work, "Hard.lean"), keyFile("the key file ~/.brainchain/payer.key")],
+        ["collatz-conjecture", wallet, keyFile("the key file BRAINCHAIN_PAYER_KEY_FILE names")],
+        ["collatz-conjecture", "~/.brainchain/notes.lean", keyFolder("~/.brainchain")],
+        ["collatz-conjecture", join(home, ".ssh", "Id.lean"), keyFolder("~/.ssh")],
+        ["collatz-conjecture", at(".env", "DEPLOYER=1\n"), /which is an environment file, where settings and often keys are kept\. brainchain-mcp never sends one/],
+        ["collatz-conjecture", join(work, "Dir.lean"), /Dir\.lean is not a regular file\.$/],
+        ["collatz-conjecture", at("notes.txt"), /notes\.txt(?:, which leads to \S+notes\.txt,)? is not a Lean file: send the \.lean file itself\.$/],
+        ["collatz-conjecture", at("Leak.lean", `${FILE}-- ${key.slice(2)}\n`), /Leak\.lean contains 64 hex digits in a row, the form of a private key\. A Lean proof never needs one, so nothing was signed or sent\./],
+        ["collatz-conjecture", at("Words.lean", `${FILE}-- ${generateMnemonic(english)}\n`), /Words\.lean contains a seed phrase\. A Lean proof never needs one/],
+        [SLUG, payer, keyFile("the key file ~/.brainchain/payer.key")],
+        [SLUG, at("answer.json", `{"words": [[0, 2, 0, 2, 0]], "note": "-----BEGIN PRIVATE KEY-----"}`), /answer\.json contains a private key\./],
+      ] as const) {
+        const { w, done } = send(problem, file);
+        const desk = vi.spyOn(w.solve, "desk");
+        await expect(done).rejects.toThrow(SolveUsageError);
+        await expect(send(problem, file).done).rejects.toThrow(why);
+        expect(desk).not.toHaveBeenCalled();
+        expect(w.grade).not.toHaveBeenCalled();
+        expect(w.fetched.filter((f) => !f.url.endsWith("/problems.json"))).toEqual([]);
+      }
+      const ok = send("collatz-conjecture", at("Solution.lean"));
+      expect(await ok.done).toBe(0);
+      expect(ok.w.grade).toHaveBeenCalledTimes(1);
+      expect((ok.w.grade.mock.calls[0]![0] as { result: string }).result).toBe(FILE);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("holds a paid Lean answer to the limit of a worker's attempt, and says so in its usage", () => {

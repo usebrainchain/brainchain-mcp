@@ -2,8 +2,12 @@
 // checker as its checks, so an answer is a paid grade like any other: BrainChain runs the checker on it, the decision
 // is recorded, and an accepted answer is published in the record. A Lean problem's answer is a Lean file, paid as a
 // grade at the Lean price and decided by BrainChain's Lean check, which can take hours.
+import { realpathSync, statSync, type Stats } from "node:fs";
+import { resolve } from "node:path";
+
 import { MAX_PROOF_BYTES } from "./attempts.js";
-import { formatUnits } from "./config.js";
+import { expandHome, formatUnits } from "./config.js";
+import { keyPlaceProblem, refuseCredentials, refuseLeanSecrets } from "./credentials.js";
 import type { Desk } from "./tools.js";
 
 export const BOARD_URL = "https://usebrainchain.com/problems.json";
@@ -25,7 +29,9 @@ BrainChain runs the problem's checker on the answer and records the decision. Ea
 paying wallet, whatever the verdict: run brainchain-mcp init to create that wallet, and brainchain-mcp wallet to check it.
 A Lean file costs the Lean price, which the command shows before it pays. A Lean check can take hours: the command
 waits up to six hours and prints where to read the verdict, free, if it stops sooner.
-An accepted answer is published in its decision record, so send only what may be public.
+An accepted answer is published in its decision record, so send only what may be public. The command never reads a
+key file, a file in ~/.brainchain, ~/.ssh or another folder that holds keys, or an environment file, even through a
+link, and refuses an answer that holds a credential or key material before it pays.
 
 Exits 0 when the answer is accepted, 1 when it is refused, and 2 when it could not be sent or the verdict is not in yet.
 
@@ -159,6 +165,8 @@ export interface SolveOptions {
   /** The paying client, made only once an answer is ready to send. */
   desk: () => { desk: Pick<Desk, "grade" | "getGrade">; origin: string; cost: string; wallet?: string; chain: string; pays: Pays };
   read: (path: string) => Promise<Uint8Array>;
+  /** Settings that name key files (`*_KEY_FILE`), so a file they name is never read. Defaults to the process environment. */
+  env?: Record<string, string | undefined>;
   wait: (ms: number) => Promise<void>;
   log: (line: string) => void;
   now: () => number;
@@ -204,10 +212,50 @@ function list(b: Board, now: number): string {
   return `${records}\n\nLean problems: prove or disprove the theorem in Lean 4\n\n${lean.join("\n")}\n\n${leanBounty}\nSend a proof with: brainchain-mcp solve <problem> <file.lean>`;
 }
 
-async function readFile(path: string, options: SolveOptions): Promise<Uint8Array> {
-  return options.read(path).catch((error: unknown) => {
+/** The guard's refusal as this command says it: there is no server here, and the file is the one given on the command line. */
+const asCommand = (problem: string) => problem.replace(/^file names /, "").replace(/\bThe server\b/g, "brainchain-mcp");
+
+/**
+ * Reads the answer file, never one that is, links to or sits with a key or settings file: the same guard the Lean proof
+ * tool has, checked on the path as given and again with every link resolved, before a byte is read. A Lean answer must
+ * also be a regular .lean file within the limit. The file read is the resolved one, so a link swapped after the check
+ * is not followed.
+ */
+async function readFile(path: string, options: SolveOptions, lean = false): Promise<Uint8Array> {
+  const env = options.env ?? process.env;
+  const given = resolve(expandHome(path));
+  const before = keyPlaceProblem(given, given, undefined, env);
+  if (before) throw new SolveUsageError(asCommand(before));
+  let real: string | undefined;
+  let stats: Stats | undefined;
+  try {
+    real = realpathSync.native(given);
+    stats = statSync(real);
+  } catch {
+    // Not on disk: the read below says why.
+  }
+  if (real && stats) {
+    const problem = keyPlaceProblem(given, real, stats, env);
+    if (problem) throw new SolveUsageError(asCommand(problem));
+    if (!stats.isFile()) throw new SolveUsageError(`${path} is not a regular file.`);
+    if (lean && !/\.lean$/i.test(real)) throw new SolveUsageError(`${path}${real === given ? "" : `, which leads to ${real},`} is not a Lean file: send the .lean file itself.`);
+    if (lean && stats.size > MAX_PROOF_BYTES) throw new SolveUsageError(`${path} is ${count(stats.size)} bytes. BrainChain's Lean check takes at most ${count(MAX_PROOF_BYTES)}.`);
+  } else if (lean && !/\.lean$/i.test(given)) {
+    throw new SolveUsageError(`${path} is not a Lean file: send the .lean file itself.`);
+  }
+  return options.read(real ?? path).catch((error: unknown) => {
     throw new SolveUsageError(`${path} could not be read (${error instanceof Error ? error.message : String(error)}).`);
   });
+}
+
+/** A credential or key material in an answer is refused before anything is paid or sent: an accepted answer is published. */
+function refuseSecrets(lean: boolean, path: string, text: string): void {
+  try {
+    if (lean) refuseLeanSecrets(path, text);
+    else refuseCredentials([[path, text]]);
+  } catch (error) {
+    throw new SolveUsageError(error instanceof Error ? error.message : String(error));
+  }
 }
 
 /** The most the desk reads as a grade's body: the file escaped into JSON has to fit. */
@@ -281,7 +329,7 @@ async function solveLean(b: Board, row: LeanRow, path: string, options: SolveOpt
   const { log } = options;
   const { commit } = row;
   if (!commit) throw new SolveUsageError(`${row.problem} is not proved by sending the proof to BrainChain: ${b.board}/${row.problem}.txt says where its proof goes.`);
-  const bytes = await readFile(path, options);
+  const bytes = await readFile(path, options, true);
   let file: string;
   try {
     // Sent exactly as it is, a byte order mark included: the check reads these bytes and no others.
@@ -292,6 +340,7 @@ async function solveLean(b: Board, row: LeanRow, path: string, options: SolveOpt
   if (file.trim().length === 0) throw new SolveUsageError(`${path} is empty.`);
   // One limit for a Lean file, whether it is sent as a paid answer here or as a worker's attempt.
   if (bytes.byteLength > MAX_PROOF_BYTES) throw new SolveUsageError(`${path} is ${count(bytes.byteLength)} bytes. BrainChain's Lean check takes at most ${count(MAX_PROOF_BYTES)}.`);
+  refuseSecrets(true, path, file);
 
   const { desk, origin, wallet, chain, pays } = options.desk();
   log(`${row.name}. Sending ${path} (${count(bytes.byteLength)} bytes) to BrainChain's Lean check, against ${row.decl} at formal-conjectures ${commit.slice(0, 8)}.`);
@@ -390,6 +439,7 @@ export async function runSolve(args: readonly string[], options: SolveOptions): 
     throw new SolveUsageError(`The board has no problem named ${slug}. It lists: ${b.problems.map((p) => p.problem).join(", ")}${others}.`);
   }
   const text = new TextDecoder().decode(await readFile(path, options));
+  refuseSecrets(false, path, text);
   let solution: unknown;
   try {
     solution = JSON.parse(text);
