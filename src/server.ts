@@ -25,6 +25,7 @@ import { createDesk, erc20, firstLine } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL } from "./readiness.js";
 import { createHolds, createReclaims, type Reclaims } from "./reclaim.js";
+import { createSellers, type Sellers } from "./sellers.js";
 import { SIGHTINGS_NAME, SIGHTINGS_TOOL } from "./sightings.js";
 import { readTokenTimeline, TIMELINE_NAME, TIMELINE_TOOL } from "./timeline.js";
 import {
@@ -55,6 +56,8 @@ import {
   postLeanProofTool,
   postStagedTool,
   postTaskTool,
+  PAY_SELLER_NAME,
+  paySellerTool,
   RECLAIM_NAME,
   reclaimTool,
   SIT_EXAM_NAME,
@@ -75,6 +78,7 @@ export const INSTRUCTIONS =
   `If a post returns possiblyCharged, do not post the task again: read the order instead. ` +
   `${POST_STAGED_NAME} pays once for several tasks held in escrow on Base, each stage paid for only if its work is accepted; read each stage's order with ${GET_TASK_NAME}. ` +
   `${RECLAIM_NAME} takes a payment back from escrow when its capture deadline passes with no decision. ` +
+  `${PAY_SELLER_NAME} pays another x402 seller that names BrainChain as its judge, and the seller is paid only if BrainChain accepts its work; if the reply says possiblyCharged, do not buy again. ` +
   `A rejected task stays not done until its refund is sent, which can take hours: say so as soon as next does, then read the order once more after retryAfterSeconds. ` +
   `Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when state reads refund-failed and next says who to write to; pass that on. ` +
   `To have BrainChain judge work delivered somewhere else, send the brief and the result to ${GRADE_NAME}, and read the verdict with ${GET_GRADE_NAME} until done is true if it is not done at once. ` +
@@ -283,6 +287,8 @@ interface Wiring {
   getTaskTool: Tool;
   reclaims: Reclaims;
   reclaimTool: Tool;
+  sellers: Sellers;
+  sellerTool: Tool;
   examTools: Tool[];
   refused: Map<string, string>;
 }
@@ -306,9 +312,11 @@ function unreadable(problem: string): Wiring {
     getTaskTool: getTaskTool(problem),
     reclaims: { reclaim: refuse },
     reclaimTool: reclaimTool(undefined, problem),
+    sellers: { pay: refuse },
+    sellerTool: paySellerTool(problem),
     examTools: examTools(problem, problem),
     refused: new Map(
-      [POST_TASK_NAME, POST_STAGED_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, RECLAIM_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
+      [POST_TASK_NAME, POST_STAGED_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, RECLAIM_NAME, PAY_SELLER_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
     ),
   };
 }
@@ -364,7 +372,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
   // sending a Lean proof need the key and no record, and so do reading an order and taking its payment back from
   // escrow, which only the wallet that paid may do: only a key problem stops those.
   const refused = new Map<string, string>();
-  if (problem) for (const name of [POST_TASK_NAME, POST_STAGED_NAME, POST_LEAN_PROOF_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
+  if (problem) for (const name of [POST_TASK_NAME, POST_STAGED_NAME, POST_LEAN_PROOF_NAME, PAY_SELLER_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
   if (keyProblem) for (const name of [GET_TASK_NAME, RECLAIM_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
   // With no wallet at all, and BrainChain's own desk, a GitHub sign-in grades through the free checks. A server with a wallet always pays from it.
   let free: Wiring["free"];
@@ -401,6 +409,8 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     getTaskTool: getTaskTool(keyProblem),
     reclaims: createReclaims({ config, signer: payer, holds, view: desk.get }),
     reclaimTool: reclaimTool(account?.address, keyProblem),
+    sellers: createSellers({ config, signer: payer, limits, holds, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
+    sellerTool: paySellerTool(terms),
     examTools: examTools(terms, keyProblem),
     bonds: createBonds({ config, signer: payer, limits }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
@@ -474,7 +484,7 @@ export interface Wired {
  * watcher that serves the hosted endpoint has set its own.
  */
 export function wire(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}, hosted = false): Wired {
-  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, reclaims, reclaimTool: reclaimToolDef, examTools: examToolList, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
+  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, reclaims, reclaimTool: reclaimToolDef, sellers, sellerTool: sellerToolDef, examTools: examToolList, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
   const problem = typeof terms === "string" ? terms : terms.problem;
   const log = options.log ?? console.error;
   if (problem) log(`brainchain-mcp has an invalid setting: ${problem}`);
@@ -527,6 +537,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     proofTool,
     getTaskToolDef,
     reclaimToolDef,
+    sellerToolDef,
     gradeToolDef,
     GET_GRADE_TOOL,
     PREMIUMS_TOOL,
@@ -548,7 +559,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
   ];
   // Only brainchain_grade takes free checks. brainchain_call records each call under the wallet that paid, so it needs this server's own.
   const gradeDesk = free ? { ...desk, grade: free } : desk;
-  const call = (name: string, args: unknown, signal?: AbortSignal) => callTool(name === GRADE_NAME ? gradeDesk : desk, name, args, undefined, bonds, refused, readers, signal, proofs, reclaims);
+  const call = (name: string, args: unknown, signal?: AbortSignal) => callTool(name === GRADE_NAME ? gradeDesk : desk, name, args, undefined, bonds, refused, readers, signal, proofs, reclaims, sellers);
   return { tools, call, watcher: watchProblem ? undefined : watcher };
 }
 

@@ -15,6 +15,9 @@ import { concat, encodeAbiParameters, getAddress, isAddress, keccak256, parseAbi
  * A staged job is one payment for several tasks, held under BrainChain's StagedCapture on Base: each stage's amount
  * goes to the desk when that stage's work is accepted, and the amounts of refused stages go back to the paying wallet
  * once every stage is decided. Its salt is the hash of the plan, every stage's task, close and amount.
+ *
+ * Another seller's payment is held under JudgedCapture too, when its 402 carries the terms BrainChain gives for the
+ * work. The task in its salt is then a hash of what the work is judged against, which the desk computes.
  */
 export const AUTH_CAPTURE = "auth-capture";
 
@@ -134,7 +137,7 @@ export function holdOf(requirements: PaymentRequirements, operator: `0x${string}
 }
 
 /** Signs the payer's transfer authorization to the escrow's collector, for exactly the amount offered, under `salt`. */
-async function authorize(signer: ClientEvmSigner, requirements: PaymentRequirements, operator: `0x${string}`, named: Offered, salt: bigint, captureDeadline: number, nowMs: number) {
+async function authorize(signer: ClientEvmSigner, requirements: PaymentRequirements, operator: `0x${string}`, named: Offered, salt: bigint, captureDeadline: number, nowMs: number, refundDeadline = captureDeadline) {
   const chainId = Number(requirements.network.split(":")[1]);
   const validBefore = Math.floor(nowMs / 1000) + requirements.maxTimeoutSeconds;
   const info: PaymentInfo = {
@@ -145,7 +148,7 @@ async function authorize(signer: ClientEvmSigner, requirements: PaymentRequireme
     maxAmount: BigInt(requirements.amount),
     preApprovalExpiry: validBefore,
     authorizationExpiry: captureDeadline,
-    refundExpiry: captureDeadline,
+    refundExpiry: refundDeadline,
     minFeeBps: named.feeBps.min,
     maxFeeBps: named.feeBps.max,
     feeReceiver: named.feeReceiver,
@@ -171,6 +174,48 @@ export function escrowScheme(signer: ClientEvmSigner, operator: `0x${string}`, n
       const hold = holdOf(requirements, operator, at);
       if (typeof hold === "string") throw new Error(hold);
       return { x402Version, payload: await authorize(signer, requirements, operator, hold, saltOf(hold.terms), hold.captureDeadline, at) };
+    },
+  };
+}
+
+export interface SellerHold extends Hold {
+  refundDeadline: number;
+}
+
+/**
+ * The escrow terms in another seller's offer, or why this server will not sign them. `judged` is the accept BrainChain
+ * gives for what the work is judged against: the offer must carry each of its fields unchanged, the task among them, so
+ * the payment moves on a grade against the buyer's own terms and no others. The seller sets only its price and times.
+ */
+export function sellerHoldOf(requirements: PaymentRequirements, judged: Record<string, unknown>, operator: `0x${string}`, nowMs: number): SellerHold | string {
+  const named = offered(judged, operator);
+  if (typeof named === "string") return named;
+  const { task, barBps } = judged;
+  if (typeof task !== "string" || !/^0x[0-9a-fA-F]{48}$/.test(task) || !whole(barBps, 1, 10_000)) return "BrainChain's terms did not state the task and the bar.";
+  const extra = requirements.extra ?? {};
+  if (!same(extra.task, task)) return "The seller's offer names another task than BrainChain gives for this brief, so its payment would be judged on other terms. Send the title, brief, levels, pass, checks and schema exactly as the seller states them.";
+  for (const [field, value] of Object.entries(judged)) {
+    if (!(typeof value === "string" ? same(extra[field], value) : extra[field] === value)) return `The seller's offer has ${field} as ${JSON.stringify(extra[field])}, and BrainChain's terms have ${JSON.stringify(value)}.`;
+  }
+  const { windowsClose, captureDeadline, refundDeadline } = extra;
+  const last = 2 ** 48 - 1;
+  if (!whole(windowsClose, 1, last) || !whole(captureDeadline, 1, last) || !whole(refundDeadline, 1, last)) return "The seller's offer did not state when its windows close, its capture deadline and its refund deadline.";
+  const now = Math.floor(nowMs / 1000);
+  if (windowsClose <= now) return "The seller's offer has windows that have already closed.";
+  if (captureDeadline < windowsClose + CAPTURE_MARGIN || refundDeadline < captureDeadline) return "The seller's offer needs a capture deadline at least a day after its windows close, and a refund deadline no earlier than that.";
+  if (captureDeadline > now + MAX_HOLD_DAYS * 86_400 + CAPTURE_MARGIN) return `The seller's offer could hold the payment until ${new Date(captureDeadline * 1000).toISOString()}, and this server lets a payment wait at most ${MAX_HOLD_DAYS + 1} days.`;
+  return { ...named, terms: { task: task as Hex, barBps, windowsClose }, captureDeadline, refundDeadline };
+}
+
+/** An x402 client for another seller's payment, held under `operator` on the terms BrainChain gave as `judged`. */
+export function sellerScheme(signer: ClientEvmSigner, operator: `0x${string}`, judged: Record<string, unknown>, now = () => Date.now()): SchemeNetworkClient {
+  return {
+    scheme: AUTH_CAPTURE,
+    async createPaymentPayload(x402Version, requirements) {
+      const at = now();
+      const hold = sellerHoldOf(requirements, judged, operator, at);
+      if (typeof hold === "string") throw new Error(hold);
+      return { x402Version, payload: await authorize(signer, requirements, operator, hold, saltOf(hold.terms), hold.captureDeadline, at, hold.refundDeadline) };
     },
   };
 }

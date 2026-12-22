@@ -139,6 +139,8 @@ export interface Config {
   payTo: `0x${string}`;
   /** With BRAINCHAIN_ESCROW on, the JudgedCapture a task's payment is held under; tasks are then paid into escrow only. */
   escrow?: `0x${string}`;
+  /** The JudgedCapture another seller's payment is held under, or why this server cannot pay one that BrainChain judges. */
+  judged: { contract: `0x${string}` } | { closed: string };
   /** The StagedCapture a staged job's one payment is held under, or why this server cannot pay for a staged job. */
   staged: { contract: `0x${string}` } | { closed: string };
   rpc: string;
@@ -245,6 +247,16 @@ function escrowContract(env: Record<string, string | undefined>, desk: string, p
   return published;
 }
 
+/** Where a payment to another seller can be held: BrainChain's JudgedCapture on the paying chain, judged by the network's own desk. */
+function judgedContract(env: Record<string, string | undefined>, desk: string, presetDesk: string, published: `0x${string}` | undefined, chain: string): Config["judged"] {
+  if (envString(env, "BRAINCHAIN_ESCROW_CONTRACT") !== undefined) return { contract: envAddress(env, "BRAINCHAIN_ESCROW_CONTRACT", "") };
+  if (new URL(desk).href !== new URL(presetDesk).href) {
+    return { closed: "BRAINCHAIN_DESK_URL names a desk other than the network's own, so set BRAINCHAIN_ESCROW_CONTRACT to the contract that holds the payments that desk judges to pay a seller through it." };
+  }
+  if (!published) return { closed: `BrainChain has no escrow contract on ${chain} yet, so it cannot judge a payment to another seller there.` };
+  return { contract: published };
+}
+
 /** Where a staged job's payment can be held: BrainChain's StagedCapture for the network's own desk, on Base only. */
 function stagedContract(env: Record<string, string | undefined>, desk: string, presetDesk: string, published: `0x${string}` | undefined, payOn: string, chain: string): Config["staged"] {
   if (envString(env, "BRAINCHAIN_STAGED_CONTRACT") !== undefined) return { contract: envAddress(env, "BRAINCHAIN_STAGED_CONTRACT", "") };
@@ -301,6 +313,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
   }
   const escrow = escrowContract(env, desk, preset.desk, ESCROW[name][payOn], preset.chain);
   const staged = stagedContract(env, desk, preset.desk, STAGED[name], payOn, preset.chain);
+  const judged = judgedContract(env, desk, preset.desk, ESCROW[name][payOn], preset.chain);
   // Under a raised ceiling the desk may have raised its prices too, so a cost is named only up to the ceiling.
   const cost = (price: bigint) => (maxPrice > PRICE.task ? `at most ${formatUnits(maxPrice)} ${preset.token}` : `${formatUnits(price)} ${preset.token}`);
   const refused = (price: bigint, what: string) =>
@@ -319,6 +332,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
     asset: envAddress(env, "BRAINCHAIN_PAYMENT_ASSET", preset.asset),
     payTo: envAddress(env, "BRAINCHAIN_PAY_TO", preset.payTo),
     ...(escrow ? { escrow } : {}),
+    judged,
     staged,
     rpc: envUrl(env, "BRAINCHAIN_PAYMENT_RPC", preset.rpc),
     chain: preset.chain,
@@ -341,6 +355,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
       chain: preset.chain,
       finalAfter: preset.finalAfter,
       ...("closed" in staged ? { stagedClosed: staged.closed } : {}),
+      ...("closed" in judged ? { sellersClosed: judged.closed } : {}),
     },
   };
 }

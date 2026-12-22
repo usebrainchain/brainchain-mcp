@@ -93,7 +93,7 @@ const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase(
  * Whether an authorization for these terms lapses within the cap. The desk's terms are decoded without a schema, and
  * x402 adds the lifetime to the clock: a string "600" would pass a plain comparison and then be appended as digits.
  */
-const lapsesInTime = (r: { maxTimeoutSeconds: unknown }) => Number.isSafeInteger(r.maxTimeoutSeconds) && (r.maxTimeoutSeconds as number) >= 1 && (r.maxTimeoutSeconds as number) <= MAX_TIMEOUT_SECONDS;
+export const lapsesInTime = (r: { maxTimeoutSeconds: unknown }) => Number.isSafeInteger(r.maxTimeoutSeconds) && (r.maxTimeoutSeconds as number) >= 1 && (r.maxTimeoutSeconds as number) <= MAX_TIMEOUT_SECONDS;
 export const firstLine = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n")[0] ?? "";
 /** Text from the desk or a library, ended as a sentence so what this server adds after it reads apart. */
 export const sentence = (text: string) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
@@ -153,7 +153,7 @@ export function retryAfter(response: Response): number | undefined {
 export const BODY_LIMIT = 1 << 20;
 
 /** A body as text up to `limit` bytes; one that runs past it is cancelled there and comes back cut. */
-async function capped(response: Response, limit = BODY_LIMIT): Promise<{ text: string; cut: boolean }> {
+export async function capped(response: Response, limit = BODY_LIMIT): Promise<{ text: string; cut: boolean }> {
   const reader = response.body?.getReader();
   if (!reader) return { text: "", cut: false };
   const decoder = new TextDecoder();

@@ -86,6 +86,14 @@ describe("taking a payment back", () => {
     expect(chain.reclaim).not.toHaveBeenCalled();
   });
 
+  it("names the seller that was paid when it is not BrainChain", async () => {
+    const seller = "0x3333333333333333333333333333333333333333";
+    const captured = { collected: true, held: 0n, refundable: 3_000_000n };
+    const paid = setup({ state: captured, kept: { network: config.network, orders: [ORDER], info: { ...info, receiver: seller } } });
+    expect(await paid.reclaim(ORDER)).toMatchObject({ state: "captured", next: expect.stringContaining(`released 3 USDC to the seller ${seller},`) });
+    expect(await setup({ state: captured }).reclaim(ORDER)).toMatchObject({ next: expect.stringContaining("released 3 USDC to it,") });
+  });
+
   it("sends one transaction for two calls at once", async () => {
     const { reclaim, chain } = setup();
     const [first, second] = await Promise.all([reclaim(ORDER), reclaim(ORDER)]);

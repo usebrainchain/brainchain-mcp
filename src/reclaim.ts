@@ -169,7 +169,7 @@ export interface Reclaims {
 }
 
 export interface ReclaimsOptions {
-  config: Pick<Config, "network" | "chainId" | "chain" | "token" | "rpc">;
+  config: Pick<Config, "network" | "chainId" | "chain" | "token" | "rpc" | "payTo">;
   /** Called when the tool is used, so the server can start without a key. */
   signer: () => PrivateKeyAccount;
   holds: Holds;
@@ -216,7 +216,7 @@ export function createReclaims({ config, signer, holds, view, connect = createEs
     if (held === 0n) {
       const next =
         refundable > 0n
-          ? `The escrow on ${config.chain} holds nothing more of this payment: BrainChain accepted work this payment was for, so the escrow released ${amount(refundable)} to it, and anything beyond that went back to this wallet.`
+          ? `The escrow on ${config.chain} holds nothing more of this payment: BrainChain accepted work this payment was for, so the escrow released ${amount(refundable)} to ${info.receiver.toLowerCase() === config.payTo.toLowerCase() ? "it" : `the seller ${info.receiver}`}, and anything beyond that went back to this wallet.`
           : `The escrow on ${config.chain} holds nothing of this payment: it already went back to this wallet.`;
       return { ...stands, state: refundable > 0n ? "captured" : "returned", done: true, next };
     }

@@ -24,6 +24,7 @@ import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
 import type { Reclaims } from "./reclaim.js";
+import type { SellerRequest, Sellers } from "./sellers.js";
 import { MIN_BOND, MISSED_TO } from "./shipped.js";
 import { readTokenSightings, SIGHTINGS_NAME, SIGHTINGS_TOOL, SightingsError, type SightingsBoard } from "./sightings.js";
 import { readTokenTimeline, TIMELINE_NAME, TIMELINE_TOOL, type TimelineBoard } from "./timeline.js";
@@ -50,6 +51,8 @@ export interface Terms {
   free?: string;
   /** Why this server cannot pay for a staged job; absent when it can. */
   stagedClosed?: string;
+  /** Why this server cannot pay another seller that BrainChain judges; absent when it can. */
+  sellersClosed?: string;
 }
 
 export const POST_TASK_NAME = "brainchain_post_task";
@@ -60,6 +63,7 @@ export const SUBMIT_LEAN_PROOF_NAME = "brainchain_submit_lean_proof";
 export const MAX_TASK_BYTES = 64_000;
 export const GET_TASK_NAME = "brainchain_get_task";
 export const RECLAIM_NAME = "brainchain_reclaim";
+export const PAY_SELLER_NAME = "brainchain_pay_seller";
 export const BOND_TASK_NAME = "brainchain_bond_task";
 export const BOND_STATUS_NAME = "brainchain_bond_status";
 export const GRADE_NAME = "brainchain_grade";
@@ -341,6 +345,52 @@ export function gradeTool(terms: Terms | string): Tool {
   };
 }
 
+const PAY_SELLER_INPUT: Tool["inputSchema"] = {
+  type: "object",
+  properties: {
+    url: { type: "string", minLength: 1, maxLength: 2048, description: "The seller's https address that answers 402." },
+    request: { type: "object", description: "Optional: the JSON object to send the seller in a POST. Without it the seller is asked with a GET." },
+    maxPrice: { type: "string", pattern: "^[0-9]{1,9}(\\.[0-9]{1,6})?$", description: "The most to pay the seller, in the token this server pays in, such as \"0.5\". If the seller asks more, nothing is signed." },
+    brief: { type: "string", minLength: 1, maxLength: 32000, description: `What the work has to do. BrainChain judges the delivery against it, so read it as the seller states it and pay only if it is what you want. Up to 32,000 UTF-16 units: ${UNITS}.` },
+    title: { type: "string", minLength: 1, maxLength: 120, description: "Optional: the title in the seller's terms, when they have one." },
+    levels: { ...(GRADE_INPUT.properties!.levels as object), description: "Optional: the quality levels in the seller's terms, best first, when they have any." },
+    pass: { type: "integer", minimum: 0, maximum: 3, description: "Optional, with levels: the index of the lowest level that passes." },
+    checks: {
+      type: "object",
+      properties: { language: { type: "string", enum: ["python", "javascript"] }, code: { type: "string", minLength: 1, maxLength: 32000 } },
+      required: ["language", "code"],
+      additionalProperties: false,
+      description: "Optional: the tests in the seller's terms, when they are given apart from the brief.",
+    },
+    schema: { type: "object", description: "Optional: the JSON schema in the seller's terms, when it is given apart from the brief." },
+  },
+  required: ["url", "maxPrice", "brief"],
+  additionalProperties: false,
+};
+
+/** Paying another seller, with BrainChain as the judge its 402 names. */
+export function paySellerTool(terms: Terms | string): Tool {
+  const about =
+    `Buy work from another x402 seller that names BrainChain as its judge. The payment waits in escrow under BrainChain's contract: the seller is paid only if BrainChain accepts its work against the brief you give, and if BrainChain refuses it the full amount comes back to the paying wallet. With no verdict by the capture deadline, ${RECLAIM_NAME} takes the payment back. ` +
+    `Give the brief, and any title, levels, pass, checks and schema, exactly as the seller states them. Before it signs, this server asks BrainChain which task those terms stand for and refuses an offer that names another, that is not held by BrainChain's own contract, or that could hold the payment longer than 15 days. ` +
+    `The seller asks BrainChain for the verdict and pays for it. BrainChain judges the delivery the seller sends it, so compare that grade's \`agreement.delivery\` with \`deliveryHash\` in this tool's reply. The brief is published with the decision, so never include credentials or text that cannot be published. `;
+  const closed = typeof terms === "string" ? undefined : terms.sellersClosed;
+  return {
+    name: PAY_SELLER_NAME,
+    title: "Pay a seller that BrainChain judges",
+    description:
+      typeof terms === "string"
+        ? `${invalidSetting(terms)}${about}`
+        : (terms.problem ? invalidSetting(terms.problem) : closed ? `Not available: ${closed} Until then this tool only returns that error. ` : "") +
+          about +
+          `It pays at most maxPrice and at most this server's BRAINCHAIN_MAX_PRICE_UNITS, from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}, and counts against its budget and daily limit. ` +
+          `Returns the seller's answer, an order id for ${RECLAIM_NAME} and the escrow's terms. If the reply says possiblyCharged, do not buy again: call ${RECLAIM_NAME} with the order to see whether the escrow holds the payment. ` +
+          `While this server keeps running, an identical request within ${REPOST_AFTER_MINUTES} minutes returns the first purchase, marked duplicate, instead of paying again.`,
+    inputSchema: PAY_SELLER_INPUT,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  };
+}
+
 export const GET_GRADE_TOOL: Tool = {
   name: GET_GRADE_NAME,
   title: "Read a BrainChain grade",
@@ -380,7 +430,7 @@ export const GET_TASK_TOOL: Tool = getTaskTool();
 
 const RECLAIM_INPUT: Tool["inputSchema"] = {
   type: "object",
-  properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: `Order id of the task, or the job id or any stage's order id of a job from ${POST_STAGED_NAME}.` } },
+  properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: `Order id of the task, the job id or any stage's order id of a job from ${POST_STAGED_NAME}, or the order id of a purchase from ${PAY_SELLER_NAME}.` } },
   required: ["order"],
   additionalProperties: false,
 };
@@ -859,7 +909,14 @@ export function checkGrade(input: Record<string, unknown>): GradeRequest {
   if (BLANK.test(result.trim())) throw new Error("result is empty.");
   const bytes = Buffer.byteLength(result);
   if (bytes > MAX_RESULT_BYTES) throw new Error(`result is ${count(bytes)} bytes; the limit is ${count(MAX_RESULT_BYTES)}.`);
-  const request: GradeRequest = { brief, result };
+  const request: GradeRequest = { brief, result, ...gradedOn(input) };
+  refuseCredentials([["title", request.title], ["brief", brief], ...(request.levels ?? []).map((level, i): [string, string] => [`levels[${i}]`, level]), ["result", result]]);
+  return request;
+}
+
+/** The optional terms a grade is made on: its title, its levels and the lowest that passes. */
+function gradedOn(input: Record<string, unknown>): Pick<GradeRequest, "title" | "levels" | "pass"> {
+  const request: Pick<GradeRequest, "title" | "levels" | "pass"> = {};
   if (input.title !== undefined) {
     const title = text("title", input.title, 120);
     if (/[\n\r\u2028\u2029]/.test(title)) throw new Error("title must be one line.");
@@ -880,8 +937,25 @@ export function checkGrade(input: Record<string, unknown>): GradeRequest {
     }
     request.pass = input.pass as number;
   }
-  refuseCredentials([["title", request.title], ["brief", brief], ...(request.levels ?? []).map((level, i): [string, string] => [`levels[${i}]`, level]), ["result", result]]);
   return request;
+}
+
+/** A purchase from another seller: where, for how much at most, and the terms its work is judged on. */
+export function sellerPurchase(input: Record<string, unknown>): SellerRequest {
+  refuseUnknownFields(input, PAY_SELLER_INPUT);
+  const url = text("url", input.url);
+  const price = text("maxPrice", input.maxPrice);
+  if (!/^\d{1,9}(\.\d{1,6})?$/.test(price) || Number(price) <= 0) throw new Error("maxPrice is an amount above zero with at most 6 decimals, such as \"0.5\".");
+  const [whole, fraction = ""] = price.split(".");
+  const brief = text("brief", input.brief, 32_000);
+  for (const field of ["request", "checks", "schema"]) {
+    const value = input[field];
+    if (value !== undefined && (value === null || typeof value !== "object" || Array.isArray(value))) throw new Error(`${field} must be an object, not ${typeName(value)}.`);
+  }
+  const { request, checks, schema } = input as Record<string, Record<string, unknown> | undefined>;
+  const terms = { ...gradedOn(input), brief, ...(checks ? { checks } : {}), ...(schema ? { schema } : {}) };
+  refuseCredentials([["title", terms.title], ["brief", brief], ...(terms.levels ?? []).map((level, i): [string, string] => [`levels[${i}]`, level]), ["checks", checks && JSON.stringify(checks)], ["schema", schema && JSON.stringify(schema)]]);
+  return { url, ...(request ? { request } : {}), terms, maxPrice: BigInt(whole! + fraction.padEnd(6, "0")) };
 }
 
 const MAX_AGENT_ID = 2n ** 256n - 1n;
@@ -1008,6 +1082,7 @@ export async function callTool(
   signal?: AbortSignal,
   proofs?: LeanProofs,
   reclaims?: Reclaims,
+  sellers?: Sellers,
 ): Promise<CallToolResult> {
   const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
@@ -1053,8 +1128,15 @@ export async function callTool(
       if (!reclaims) return reply({ error: "This server has no escrow tool." }, true);
       refuseUnknownFields(input, RECLAIM_INPUT);
       const order = text("order", input.order).toLowerCase();
-      if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error(`order must be the 0x-prefixed, 64-character hex id that ${POST_TASK_NAME} or ${POST_STAGED_NAME} returned.`);
+      if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error(`order must be the 0x-prefixed, 64-character hex id that ${POST_TASK_NAME}, ${POST_STAGED_NAME} or ${PAY_SELLER_NAME} returned.`);
       return reply(await reclaims.reclaim(order, signal));
+    }
+    if (name === PAY_SELLER_NAME) {
+      if (!sellers) return reply({ error: "This server has no tool that pays sellers." }, true);
+      const { deliveryText, ...bought } = (await sellers.pay(sellerPurchase(input), signal)) as Record<string, unknown>;
+      const result = reply(bought);
+      if (deliveryText) result.content.push({ type: "text", text: String(deliveryText) });
+      return result;
     }
     if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {
