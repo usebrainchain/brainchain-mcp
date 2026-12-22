@@ -11,7 +11,8 @@ import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
 
 import { REPOST_AFTER_MINUTES, resolveConfig } from "./config.js";
-import { planSalt, stageOrder } from "./escrow.js";
+import { nonceOf, planSalt, stageOrder } from "./escrow.js";
+import type { Held } from "./reclaim.js";
 import { createLimits } from "./limits.js";
 import { BODY_LIMIT, canonicalStringify, createDesk, guidance, orderIdOf, paidOn, READ_SECONDS, readMessage } from "./payments.js";
 import { callTool, checkBrief, POST_STAGED_NAME, POST_TASK_NAME, type Desk } from "./tools.js";
@@ -760,6 +761,29 @@ describe("paying for a task into escrow", () => {
     expect(d.spent()).toBe(1_000_000n);
   });
 
+  it("records the payment's terms before the payment leaves, and posts when the record cannot be written", async () => {
+    for (const full of [false, true]) {
+      const kept: Held[] = [];
+      const { fetchImpl, seen } = escrowDesk((payment) => {
+        expect(kept).toHaveLength(1);
+        return accepted(payment);
+      });
+      const holds = { keep: async (held: Held) => { kept.push(held); if (full) throw new Error("ENOSPC"); }, find: async () => undefined };
+      await createDesk({ config: held, signer, approveCommand: "unused", fetch: fetchImpl, holds }).post(task);
+      const { authorization, salt } = seen[0]!.payload as { authorization: { nonce: string }; salt: string };
+      expect(kept[0]).toMatchObject({ network: held.network, orders: [orderIdOf(seen[0]!)], info: { operator: OPERATOR, payer: signer.address, maxAmount: 1_000_000n, salt: BigInt(salt) } });
+      // The nonce is the escrow's hash of every term, so a record that yields it is the payment that was signed.
+      expect(nonceOf(kept[0]!.info, held.chainId)).toBe(authorization.nonce);
+    }
+  });
+
+  it("records nothing for a payment made to the desk outright", async () => {
+    const keep = vi.fn(async () => {});
+    const { fetchImpl } = escrowDesk(accepted);
+    await createDesk({ config: base, signer, approveCommand: "unused", fetch: fetchImpl, holds: { keep, find: async () => undefined } }).post(task);
+    expect(keep).not.toHaveBeenCalled();
+  });
+
   it("pays a grade to the desk as before, since the desk holds only tasks in escrow", async () => {
     const { fetchImpl, seen } = escrowDesk((payment) => new Response(JSON.stringify({ grade: orderIdOf(payment), state: "grading" }), { status: 202 }));
     const reply = (await make(fetchImpl).grade({ brief: "Sort 3, 1 and 2.", result: "1, 2, 3" })) as Record<string, unknown>;
@@ -956,6 +980,17 @@ describe("paying for a staged job", () => {
     const reply = (await d.postStaged(stages)) as { job: string; possiblyCharged: boolean; error: string };
     expect(reply).toMatchObject({ job: orderIdOf(seen[0]!), possiblyCharged: true, error: expect.stringContaining("The desk answered 402 (Payment failed), and it holds the order as held.") });
     expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("records the one payment under the job and every stage, also when the desk's answer is lost", async () => {
+    const kept: Held[] = [];
+    const { fetchImpl, seen } = stagedDesk(() => new Response("{}", { status: 502 }));
+    const holds = { keep: async (held: Held) => void kept.push(held), find: async () => undefined };
+    await createDesk({ config: open, signer, approveCommand: "unused", fetch: fetchImpl, holds }).postStaged(stages);
+    const job = orderIdOf(seen[0]!);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.orders).toEqual([job, ...stages.map((_, index) => stageOrder(job, index))]);
+    expect(nonceOf(kept[0]!.info, open.chainId)).toBe((seen[0]!.payload.authorization as { nonce: string }).nonce);
   });
 
   it("keeps the amount counted and names every stage's order when the payment may have gone into escrow", async () => {
@@ -1452,7 +1487,7 @@ describe("what brainchain_get_task says of a payment held in escrow", () => {
       { status: "graded", accepted: true },
       {},
       {},
-      finished(`No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: it calls reclaim on the escrow at ${ESCROW} with escrow.paymentInfo. Nothing moves the payment until then.`),
+      finished(`No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: call brainchain_reclaim with this order id. Nothing moves the payment until then.`),
     ],
     ["reclaimed", { status: "graded", accepted: true }, {}, { tx: "0xcafe" }, finished(`The paying wallet took the full amount back from the escrow on ${chain} in 0xcafe.`)],
     // While the order is posted, the task's status speaks, and a refund is the escrow's to make, never a transfer of the desk's.
@@ -1501,7 +1536,7 @@ describe("what brainchain_get_task says of a payment held in escrow", () => {
         { status: "graded", accepted: true },
         {},
         {},
-        finished(`The capture deadline passed before every stage was decided, so the paying wallet takes back everything the escrow on ${chain} still holds for the job: it calls reclaim on the escrow at ${ESCROW} with escrow.paymentInfo, once for the whole job. Nothing moves the payment until then.`),
+        finished(`The capture deadline passed before every stage was decided, so the paying wallet takes back everything the escrow on ${chain} still holds for the job: call brainchain_reclaim with this order id, once for the whole job. Nothing moves the payment until then.`),
       ],
       ["reclaimed", { status: "graded", accepted: true }, {}, { tx: "0xcafe" }, finished(`The paying wallet took back what the escrow on ${chain} still held for the job in 0xcafe.`)],
       [

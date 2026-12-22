@@ -75,7 +75,8 @@ Environment:
                               the budget and the daily limit.
   BRAINCHAIN_ESCROW           on pays for each task into escrow, released to BrainChain only when it accepts the work and
                               otherwise returned in full (default off). Grades and exam sittings are paid as before.
-  BRAINCHAIN_STATE_DIR        Where the daily limit's record is kept (default ~/.brainchain). Absolute or starting with ~/.
+  BRAINCHAIN_STATE_DIR        Where the daily limit's record and the terms of escrow payments are kept (default ~/.brainchain).
+                              Absolute or starting with ~/.
   BRAINCHAIN_MAKER_WALLETS    More wallets for brainchain_market_maker_holdings and brainchain_token_timeline to follow, as
                               Name=0xAddress separated by commas (at most 20). Nobody checks whose wallets they are; their
                               entries say source configured.

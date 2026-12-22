@@ -4,9 +4,10 @@ import { wrapFetchWithPayment, x402Client, type PaymentRequirements, type Scheme
 import { keccak256, parseAbi, RpcRequestError, toBytes, type Hex } from "viem";
 
 import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINUTES, type Config } from "./config.js";
-import { escrowScheme, heldIn, stagedScheme, stageOrder } from "./escrow.js";
+import { escrowScheme, heldIn, infoOf, stagedScheme, stageOrder } from "./escrow.js";
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
 import { createLimits, type Hold, type Limits } from "./limits.js";
+import type { Holds } from "./reclaim.js";
 import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
 
 const BUDGET_REASON = "budget";
@@ -83,6 +84,8 @@ export interface DeskOptions {
   askAgainMs?: number;
   /** The budget and daily limit, shared with whatever else spends from the wallet; made here when absent. */
   limits?: Limits;
+  /** Where the terms of each payment signed into escrow are kept, so the wallet can take it back without the desk. */
+  holds?: Holds;
 }
 
 const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -434,6 +437,13 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     });
     client.onAfterPaymentCreation(async ({ paymentPayload }) => {
       payment.signed = paymentPayload;
+      const info = infoOf(paymentPayload);
+      if (!info || !options.holds) return;
+      const id = orderIdOf(paymentPayload);
+      const stages = paymentPayload.accepted.extra?.stages;
+      const orders = Array.isArray(stages) ? [id, ...stages.map((_, index) => stageOrder(id, index))] : [id];
+      // Written before the payment leaves. A record that cannot be written is still in memory, and the desk has the terms too.
+      await options.holds.keep({ network: config.network, orders, info }).catch(() => undefined);
     });
     client.onPaymentCreationFailure(async () => {
       if (!payment.signed) await unreserve(payment);
@@ -1342,7 +1352,6 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
   };
 
   const closes = typeof hold.windowsClose === "string" ? ` at ${hold.windowsClose}` : "";
-  const at = typeof hold.escrow === "string" ? ` at ${hold.escrow}` : "";
   if (staged) {
     switch (view.state) {
       case "capturing":
@@ -1359,7 +1368,7 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
       case "reclaimable":
         return {
           done: true,
-          next: `The capture deadline passed before every stage was decided, so the paying wallet takes back everything the escrow on ${chain} still holds for the job: it calls reclaim on the escrow${at} with escrow.paymentInfo, once for the whole job. Nothing moves the payment until then.`,
+          next: `The capture deadline passed before every stage was decided, so the paying wallet takes back everything the escrow on ${chain} still holds for the job: call brainchain_reclaim with this order id, once for the whole job. Nothing moves the payment until then.`,
         };
       case "reclaimed":
         return { done: true, next: `The paying wallet took back what the escrow on ${chain} still held for the job${tx}.` };
@@ -1396,7 +1405,7 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
     case "reclaimable":
       return {
         done: true,
-        next: `No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: it calls reclaim on the escrow${at} with escrow.paymentInfo. Nothing moves the payment until then.`,
+        next: `No decision reached the escrow on ${chain} by its capture deadline, so the paying wallet takes the full amount back itself: call brainchain_reclaim with this order id. Nothing moves the payment until then.`,
       };
     case "reclaimed":
       return { done: true, next: `The paying wallet took the full amount back from the escrow on ${chain}${tx}.` };

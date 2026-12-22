@@ -39,6 +39,7 @@ import {
   POST_LEAN_PROOF_NAME,
   POST_STAGED_NAME,
   POST_TASK_NAME,
+  RECLAIM_NAME,
   SIT_EXAM_NAME,
   SUBMIT_LEAN_PROOF_NAME,
 } from "./tools.js";
@@ -84,7 +85,7 @@ describe("the server", () => {
     expect(client.getServerVersion()).toMatchObject({ name: "brainchain", title: "BrainChain" });
     expect(client.getInstructions()).toBe(INSTRUCTIONS);
     const { tools } = await client.listTools();
-    expect(tools.map((tool) => tool.name)).toEqual([POST_TASK_NAME, POST_STAGED_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, GRADE_NAME, GET_GRADE_NAME, PREMIUMS_NAME, CUSTODY_NAME, MAKERS_NAME, READINESS_NAME, SIGHTINGS_NAME, TIMELINE_NAME, MARKET_CAP_NAME, BUILDER_NAME, TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME, CHANGES_NAME, WATCH_NAME, UNWATCH_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, ...EXAM_TOOLS]);
+    expect(tools.map((tool) => tool.name)).toEqual([POST_TASK_NAME, POST_STAGED_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, RECLAIM_NAME, GRADE_NAME, GET_GRADE_NAME, PREMIUMS_NAME, CUSTODY_NAME, MAKERS_NAME, READINESS_NAME, SIGHTINGS_NAME, TIMELINE_NAME, MARKET_CAP_NAME, BUILDER_NAME, TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME, CHANGES_NAME, WATCH_NAME, UNWATCH_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, ...EXAM_TOOLS]);
 
     const post = await client.callTool({ name: POST_TASK_NAME, arguments: task });
     expect(post.isError).toBe(true);
@@ -146,12 +147,12 @@ describe("the server", () => {
       expect(logged[0]).toContain(problem);
 
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(29);
+      expect(tools).toHaveLength(30);
       const description = tools.find((tool) => tool.name === POST_TASK_NAME)!.description!;
       expect(description.startsWith(`Invalid setting: ${problem}`)).toBe(true);
       expect(description).not.toMatch(/USDG|USDC/);
       // No setting was read, so neither bond tool nor the Lean proof tool can run, and the cap is named by its variable rather than as 0.
-      for (const name of [POST_STAGED_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SUBMIT_LEAN_PROOF_NAME]) expect(tools.find((tool) => tool.name === name)!.description!.startsWith(`Invalid setting: ${problem}`)).toBe(true);
+      for (const name of [POST_STAGED_NAME, RECLAIM_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SUBMIT_LEAN_PROOF_NAME]) expect(tools.find((tool) => tool.name === name)!.description!.startsWith(`Invalid setting: ${problem}`)).toBe(true);
       expect(tools.find((tool) => tool.name === BOND_TASK_NAME)!.description).toContain("at most BRAINCHAIN_MAX_BOND_UNITS per task");
       expect(tools.map((tool) => tool.description).join(" ")).not.toContain("0 USDG");
 
@@ -159,6 +160,7 @@ describe("the server", () => {
         { name: POST_TASK_NAME, arguments: task },
         { name: POST_STAGED_NAME, arguments: { stages: [task, task] } },
         { name: GET_TASK_NAME, arguments: { order } },
+        { name: RECLAIM_NAME, arguments: { order } },
         { name: GRADE_NAME, arguments: grade },
         { name: GET_GRADE_NAME, arguments: { grade: order } },
         { name: CALL_NAME, arguments: { token: "0x020bfC650A365f8BB26819deAAbF3E21291018b4" } },
@@ -260,7 +262,7 @@ describe("the server", () => {
         expect(tools.find((tool) => tool.name === name)!.description).toContain(problem);
       }
       // Delivering an exam item and sending a Lean proof pay nothing from the limits, so a setting only payments read leaves them alone.
-      for (const name of [GET_TASK_NAME, GET_GRADE_NAME, BOND_STATUS_NAME, PREMIUMS_NAME, EXAM_INFO_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME]) {
+      for (const name of [GET_TASK_NAME, RECLAIM_NAME, GET_GRADE_NAME, BOND_STATUS_NAME, PREMIUMS_NAME, EXAM_INFO_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME]) {
         expect(tools.find((tool) => tool.name === name)!.description).not.toContain("Invalid setting");
       }
 
@@ -306,8 +308,8 @@ describe("the server", () => {
       expect(logged).toHaveLength(1);
       expect(logged[0]).toContain(problem);
       const { tools } = await client.listTools();
-      // Reading an order or a bond, delivering an exam item and sending a Lean proof need the key too, so all nine tools lead with the problem.
-      for (const name of [POST_TASK_NAME, POST_STAGED_NAME, GET_TASK_NAME, GRADE_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) {
+      // Reading an order or a bond, taking a payment back, delivering an exam item and sending a Lean proof need the key too, so all ten tools lead with the problem.
+      for (const name of [POST_TASK_NAME, POST_STAGED_NAME, GET_TASK_NAME, RECLAIM_NAME, GRADE_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) {
         expect(tools.find((tool) => tool.name === name)!.description).toMatch(/^Invalid setting: /);
         expect(tools.find((tool) => tool.name === name)!.description).toContain(problem);
       }
@@ -316,6 +318,7 @@ describe("the server", () => {
         { name: POST_TASK_NAME, arguments: task },
         { name: POST_STAGED_NAME, arguments: { stages: [task, task] } },
         { name: GET_TASK_NAME, arguments: { order } },
+        { name: RECLAIM_NAME, arguments: { order } },
         { name: GRADE_NAME, arguments: grade },
         { name: BOND_TASK_NAME, arguments: { task: "12", amount: "5" } },
         { name: BOND_STATUS_NAME, arguments: { task: "12" } },
@@ -432,9 +435,9 @@ describe("the server", () => {
     }
     const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
     expect(readme).toContain(
-      "A key it cannot use stops `brainchain_post_task`, `brainchain_post_staged_job`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, and `brainchain_bond_status`, which reads this wallet's bonds; `brainchain_get_grade` needs no key and keeps working, as do the tools that read the exam, a sitting, an agent's licences and its record.",
+      "A key it cannot use stops `brainchain_post_task`, `brainchain_post_staged_job`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_reclaim`, which takes a payment back from escrow, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, and `brainchain_bond_status`, which reads this wallet's bonds; `brainchain_get_grade` needs no key and keeps working, as do the tools that read the exam, a sitting, an agent's licences and its record.",
     );
-    expect(readme).toContain("A setting only payments read stops just the seven tools that pay, `brainchain_post_task`, `brainchain_post_staged_job`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`; the other twenty-two keep working.");
+    expect(readme).toContain("A setting only payments read stops just the seven tools that pay, `brainchain_post_task`, `brainchain_post_staged_job`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`; the other twenty-three keep working.");
     expect(readme).toContain("`brainchain_post_task`, `brainchain_post_staged_job`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam` spend from the wallet");
     expect(readme).toContain("stops every tool but `brainchain_stock_premiums`, `brainchain_custody_additions`, `brainchain_market_maker_holdings`, `brainchain_token_readiness`, `brainchain_token_sightings`, `brainchain_token_timeline`, `brainchain_token_market_cap`, `brainchain_token_builder`, `brainchain_trace_outcomes`, `brainchain_calls`, `brainchain_changes`, `brainchain_watch` and `brainchain_unwatch`.");
     expect(readme).toContain("`BRAINCHAIN_STATE_DIR` (including a folder that cannot hold the daily limit's record when `BRAINCHAIN_DAILY_UNITS` is set)");

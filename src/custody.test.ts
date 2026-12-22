@@ -127,7 +127,7 @@ describe("the custody tool's words", () => {
   it("are counted with the tools that only read", () => {
     expect(CUSTODY_TOOL.annotations).toEqual({ readOnlyHint: true, openWorldHint: true });
     expect(readme).toContain(`- \`${CUSTODY_NAME}\` `);
-    expect(readme).toContain("The other twenty-two spend nothing from those limits: `brainchain_exam_submit` delivers an exam item, `brainchain_submit_lean_proof` sends a Lean proof and delivers it once hired (the delivery is a transaction on BrainChain, paid in ETH for gas), `brainchain_watch` and `brainchain_unwatch` set up and remove a watch, and the rest only read.");
+    expect(readme).toContain("The other twenty-three spend nothing from those limits: `brainchain_exam_submit` delivers an exam item, `brainchain_submit_lean_proof` sends a Lean proof and delivers it once hired (the delivery is a transaction on BrainChain, paid in ETH for gas), `brainchain_reclaim` takes a payment back from escrow (a transaction on the chain it was paid on, paid in ETH for gas), `brainchain_watch` and `brainchain_unwatch` set up and remove a watch, and the rest only read.");
     expect(readme).toContain("stops every tool but `brainchain_stock_premiums`, `brainchain_custody_additions`, ");
   });
 });

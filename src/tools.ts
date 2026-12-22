@@ -23,6 +23,7 @@ import { MAX_STAGES } from "./escrow.js";
 import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
+import type { Reclaims } from "./reclaim.js";
 import { MIN_BOND, MISSED_TO } from "./shipped.js";
 import { readTokenSightings, SIGHTINGS_NAME, SIGHTINGS_TOOL, SightingsError, type SightingsBoard } from "./sightings.js";
 import { readTokenTimeline, TIMELINE_NAME, TIMELINE_TOOL, type TimelineBoard } from "./timeline.js";
@@ -58,6 +59,7 @@ export const SUBMIT_LEAN_PROOF_NAME = "brainchain_submit_lean_proof";
 /** The desk's cap on a task as it goes on chain: title, brief, levels and pass level as JSON. */
 export const MAX_TASK_BYTES = 64_000;
 export const GET_TASK_NAME = "brainchain_get_task";
+export const RECLAIM_NAME = "brainchain_reclaim";
 export const BOND_TASK_NAME = "brainchain_bond_task";
 export const BOND_STATUS_NAME = "brainchain_bond_status";
 export const GRADE_NAME = "brainchain_grade";
@@ -375,6 +377,29 @@ export function getTaskTool(invalid?: string): Tool {
 }
 
 export const GET_TASK_TOOL: Tool = getTaskTool();
+
+const RECLAIM_INPUT: Tool["inputSchema"] = {
+  type: "object",
+  properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: `Order id of the task, or the job id or any stage's order id of a job from ${POST_STAGED_NAME}.` } },
+  required: ["order"],
+  additionalProperties: false,
+};
+
+/** Taking a payment back spends nothing from the limits and needs the key alone. */
+export function reclaimTool(wallet?: string, invalid?: string): Tool {
+  return {
+    name: RECLAIM_NAME,
+    title: "Take a payment back from escrow",
+    description:
+      (invalid ? invalidSetting(invalid) : "") +
+      `Take back a payment this server's wallet${wallet ? ` ${wallet}` : ""} made into escrow, once its capture deadline has passed with no decision. The escrow returns what it still holds to the wallet that paid, and BrainChain takes no part in it. This server keeps the terms of the payments it makes, so this works for them while BrainChain's desk cannot be reached. ` +
+      `Call it when ${GET_TASK_NAME} reads \`reclaimable\`, or when the order cannot be read and its \`captureDeadline\` has passed. Called earlier, or once the payment has moved, it sends nothing and says where the payment stands. ` +
+      `A staged job has one payment, so one call takes back everything still held for it. ` +
+      `It sends one transaction on the chain the order was paid on, so the wallet needs a little ETH there for gas. Returns the amount and the transaction. If \`done\` is false, call again after \`retryAfterSeconds\`; a payment can never be taken back twice.`,
+    inputSchema: RECLAIM_INPUT,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  };
+}
 
 const AGENT_ID = {
   type: "string",
@@ -982,6 +1007,7 @@ export async function callTool(
   readers: Partial<Readers> = {},
   signal?: AbortSignal,
   proofs?: LeanProofs,
+  reclaims?: Reclaims,
 ): Promise<CallToolResult> {
   const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
@@ -1022,6 +1048,13 @@ export async function callTool(
       const order = text("order", input.order).toLowerCase();
       if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error("order must be the 0x-prefixed, 64-character hex id that brainchain_post_task returned.");
       return orderReply(await desk.get(order));
+    }
+    if (name === RECLAIM_NAME) {
+      if (!reclaims) return reply({ error: "This server has no escrow tool." }, true);
+      refuseUnknownFields(input, RECLAIM_INPUT);
+      const order = text("order", input.order).toLowerCase();
+      if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error(`order must be the 0x-prefixed, 64-character hex id that ${POST_TASK_NAME} or ${POST_STAGED_NAME} returned.`);
+      return reply(await reclaims.reclaim(order, signal));
     }
     if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {

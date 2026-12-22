@@ -55,11 +55,14 @@ const [paymentInfoTuple] = parseAbiParameters(
   "(address operator, address payer, address receiver, address token, uint120 maxAmount, uint48 preApprovalExpiry, uint48 authorizationExpiry, uint48 refundExpiry, uint16 minFeeBps, uint16 maxFeeBps, address feeReceiver, uint256 salt)",
 );
 
-/** The nonce the payer's authorization carries: the escrow's hash of the payment with the payer left out. */
-export function nonceOf(info: PaymentInfo, chainId: number): Hex {
-  const inner = keccak256(encodeAbiParameters([{ type: "bytes32" }, paymentInfoTuple], [PAYMENT_INFO_TYPEHASH, { ...info, payer: zeroAddress }]));
+/** The escrow's getHash: the id it keeps a payment under. */
+export function hashOf(info: PaymentInfo, chainId: number): Hex {
+  const inner = keccak256(encodeAbiParameters([{ type: "bytes32" }, paymentInfoTuple], [PAYMENT_INFO_TYPEHASH, info]));
   return keccak256(encodeAbiParameters([{ type: "uint256" }, { type: "address" }, { type: "bytes32" }], [BigInt(chainId), AUTH_CAPTURE_ESCROW_V1_1_ADDRESS, inner]));
 }
+
+/** The nonce the payer's authorization carries: the escrow's hash of the payment with the payer left out. */
+export const nonceOf = (info: PaymentInfo, chainId: number): Hex => hashOf({ ...info, payer: zeroAddress }, chainId);
 
 const RECEIVE_WITH_AUTHORIZATION = {
   ReceiveWithAuthorization: [
@@ -246,6 +249,28 @@ export function stagedScheme(signer: ClientEvmSigner, operator: `0x${string}`, c
       if (typeof hold === "string") throw new Error(hold);
       return { x402Version, payload: await authorize(signer, requirements, operator, hold, planSalt(hold.plan), hold.captureDeadline, at) };
     },
+  };
+}
+
+/** The terms the escrow keeps a signed payment under, read back from what was signed and the offer it was signed for. */
+export function infoOf(signed: { accepted?: PaymentRequirements; payload: Record<string, unknown> }): PaymentInfo | undefined {
+  const { accepted, payload } = signed;
+  const extra = accepted?.extra;
+  if (accepted?.scheme !== AUTH_CAPTURE || !extra) return undefined;
+  const { from, validBefore } = payload.authorization as { from: `0x${string}`; validBefore: string };
+  return {
+    operator: getAddress(extra.captureAuthorizer as string),
+    payer: from,
+    receiver: getAddress(accepted.payTo),
+    token: getAddress(accepted.asset),
+    maxAmount: BigInt(accepted.amount),
+    preApprovalExpiry: Number(validBefore),
+    authorizationExpiry: extra.captureDeadline as number,
+    refundExpiry: extra.refundDeadline as number,
+    minFeeBps: extra.minFeeBps as number,
+    maxFeeBps: extra.maxFeeBps as number,
+    feeReceiver: getAddress(extra.feeRecipient as string),
+    salt: BigInt(payload.salt as Hex),
   };
 }
 

@@ -103,7 +103,7 @@
         },
         {
           "name": "BRAINCHAIN_STATE_DIR",
-          "description": "Folder where the daily total is kept, one file per network and wallet. Defaults to ~/.brainchain.",
+          "description": "Folder where the daily total and the terms of payments made into escrow are kept, each in one file per network and wallet. Defaults to ~/.brainchain.",
           "isRequired": false,
           "format": "filepath"
         },
