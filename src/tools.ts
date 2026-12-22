@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
@@ -10,7 +10,7 @@ import { BUILDER_NAME, BUILDER_TOOL, BuilderError, readTokenBuilder, type Builde
 import { CALL_NAME, CALL_TOOL, callArgs, callRecord, callRequest, CALLS_NAME, CALLS_TOOL, type IndexedCall } from "./calls.js";
 import { CHANGES_NAME, CHANGES_TOOL, changesQuery, createWatch, HOSTED_WATCH_URL, readCalls, readChanges, removeWatch, UNWATCH_NAME, UNWATCH_TOOL, unwatchArgs, WATCH_NAME, WATCH_TOOL, watchArgsOf, type ChangesQuery, type WatchRequest } from "./changes.js";
 import { expandHome, formatUnits, REPOST_AFTER_MINUTES, type Config } from "./config.js";
-import { refuseCredentials } from "./credentials.js";
+import { keyPlaceProblem, refuseCredentials, refuseLeanSecrets } from "./credentials.js";
 import { CUSTODY_NAME, CUSTODY_TOOL, CustodyError, DAY_MS, DEFAULT_DAYS, MAX_DAYS, named, readCustodyAdditions, readListedTokens, within, type CustodyBoard, type CustodyToken } from "./custody.js";
 import type { SymbolRow } from "./dataset/format.js";
 import { datasetReader, DatasetError, type Dataset, type DatasetRef } from "./dataset/published.js";
@@ -223,7 +223,7 @@ const SUBMIT_LEAN_PROOF_INPUT: Tool["inputSchema"] = {
     file: {
       type: "string",
       minLength: 1,
-      description: "The path of the Lean file on this machine, absolute or starting with ~/. The server reads it byte for byte, so the SHA-256 BrainChain records is the file's own. Give this or proof.",
+      description: "The path of the Lean file on this machine, absolute or starting with ~/, ending in .lean. The server reads it byte for byte, so the SHA-256 BrainChain records is the file's own. Give this or proof.",
     },
   },
   required: ["task"],
@@ -242,6 +242,7 @@ export function submitLeanProofTool(wallet?: string, invalid?: string): Tool {
       "BrainChain's Lean check reads attempts in the order they were received. The earliest attempt received that the Lean check accepts is hired by rule; a later one is not hired, even when it passes. " +
       "A worker may have one attempt waiting for a check per minimum stake, up to four. A rejected attempt keeps its slot for an hour after its verdict, or 24 hours when it failed at the lint or claim stage. Attempts close 20 minutes before the task's deadline. " +
       `Give the Lean file as \`file\`, its path on this machine, which the server reads byte for byte, or as \`proof\`, its whole text exactly as it is on disk; either way at most ${MAX_PROOF_BYTES.toLocaleString("en-US")} bytes, so the SHA-256 BrainChain records matches the local file's. ` +
+      "The server reads only a regular `.lean` file, and never a key file, a file in `~/.brainchain`, `~/.ssh` or another folder that holds keys, or an environment file, even through a link. A file or proof that holds a private key, a seed phrase or another credential is refused before anything is signed or sent. " +
       "The first call signs and sends the attempt, and returns its place in the order, its SHA-256, the slots in use and BrainChain's signed receipt, checked against the brain key BrainChain's DecisionLog names. Sending the same file again is safe: BrainChain answers with the same place. " +
       "Call again with the same task and file to see where the attempt stands. Once BrainChain hires this wallet, the next call uploads the same file and submits it on the task board before the deadline. The submit is a transaction on BrainChain, so the wallet needs a little ETH there for gas. " +
       "The Lean check of the delivered file decides the grade, and a pass pays the bounty less BrainChain's 3% fee. When the task is hired to another worker or closes, the reply says so.",
@@ -698,30 +699,44 @@ export function leanProof(input: Record<string, unknown>): LeanProofRequest {
 }
 
 /** A Lean attempt as the service takes it: the task and the file exactly as given, which its hashes are taken over. */
-export function leanAttempt(input: Record<string, unknown>): { task: bigint; proof: string } {
+export function leanAttempt(input: Record<string, unknown>, env: Record<string, string | undefined> = process.env): { task: bigint; proof: string } {
   const task = text("task", input.task);
   if (!/^[1-9]\d{0,17}$/.test(task)) throw new Error("task must be the task's id on BrainChain, a whole number above zero.");
   if (input.proof !== undefined && input.file !== undefined) throw new Error("Give proof or file, not both.");
   if (input.proof === undefined && input.file === undefined) throw new Error("proof or file is required: the Lean file's text, or its path on this machine.");
-  const [name, proof] = input.file !== undefined ? ["file", leanFile(input.file)] : ["proof", input.proof];
+  const [name, proof] = input.file !== undefined ? ["file", leanFile(input.file, env)] : ["proof", input.proof];
   if (typeof proof !== "string") throw new Error(`proof must be a string, not ${typeName(proof)}.`);
   if (BLANK.test(proof.trim())) throw new Error(`${name} is empty.`);
   const bytes = Buffer.byteLength(proof);
   if (bytes > MAX_PROOF_BYTES) throw new Error(`${name} is ${count(bytes)} bytes; the limit is ${count(MAX_PROOF_BYTES)}.`);
-  refuseCredentials([[name, proof]]);
+  refuseLeanSecrets(name, proof);
   return { task: BigInt(task), proof };
 }
 
-/** A Lean file on this machine exactly as it is on disk: a leading byte order mark stays, so the text is the file's bytes. */
-function leanFile(value: unknown): string {
+/**
+ * A Lean file on this machine exactly as it is on disk: a leading byte order mark stays, so the text is the file's bytes.
+ * Only a regular .lean file is read, and never one that is, links to or sits with this server's keys and settings.
+ */
+function leanFile(value: unknown, env: Record<string, string | undefined>): string {
   const path = expandHome(text("file", value));
   // The server does not run in the caller's folder, so a relative path would point somewhere else.
   if (!isAbsolute(path)) throw new Error("file must be an absolute path or start with ~/.");
+  const before = keyPlaceProblem(path, path, undefined, env);
+  if (before) throw new Error(before);
   let bytes: Buffer;
   try {
-    bytes = readFileSync(path);
+    const real = realpathSync.native(path);
+    const stats = statSync(real);
+    const problem = keyPlaceProblem(path, real, stats, env);
+    if (problem) throw new Error(problem);
+    if (!stats.isFile()) throw new Error(`file names ${path}, which is not a regular file.`);
+    if (!/\.lean$/i.test(real)) throw new Error(`file must name a Lean file ending in .lean; ${real === path ? path : `${path} leads to ${real}, which`} does not.`);
+    if (stats.size > MAX_PROOF_BYTES) throw new Error(`file is ${count(stats.size)} bytes; the limit is ${count(MAX_PROOF_BYTES)}.`);
+    bytes = readFileSync(real);
   } catch (error) {
-    throw new Error(`file names ${path}, which could not be read (${(error as NodeJS.ErrnoException).code ?? "unknown error"}).`);
+    const { code } = error as NodeJS.ErrnoException;
+    if (code) throw new Error(`file names ${path}, which could not be read (${code}).`);
+    throw error;
   }
   if (bytes.byteLength > MAX_PROOF_BYTES) throw new Error(`file is ${count(bytes.byteLength)} bytes; the limit is ${count(MAX_PROOF_BYTES)}.`);
   try {

@@ -1,11 +1,13 @@
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { getAddress } from "viem";
-import { describe, expect, it } from "vitest";
+import { english, generateMnemonic, generatePrivateKey } from "viem/accounts";
+import { describe, expect, it, vi } from "vitest";
 
 import { formatUnits, resolveConfig } from "./config.js";
+import { guardKey } from "./credentials.js";
 import { CustodyError, type CustodyToken } from "./custody.js";
 import { ChainError, STILL_READING } from "./history.js";
 import type { MakerBoard } from "./makers.js";
@@ -241,6 +243,66 @@ describe("callTool", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("never reads a key file, a file that links to one or sits with keys, or a file that is not Lean, and never sends key material", async () => {
+    const home = mkdtempSync(join(tmpdir(), "lean-home-"));
+    const work = mkdtempSync(join(tmpdir(), "lean-work-"));
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
+    try {
+      const sent: string[] = [];
+      const proofs: LeanProofs = { submit: async (_task, text) => (sent.push(text), { attempt: 1 }) };
+      const send = (file: string) => callTool(desk, SUBMIT_LEAN_PROOF_NAME, { task: "12", file }, undefined, undefined, undefined, undefined, undefined, proofs);
+      const key = generatePrivateKey();
+      mkdirSync(join(home, ".brainchain"), { mode: 0o700 });
+      const payer = join(home, ".brainchain", "payer.key");
+      writeFileSync(payer, `${key}\n`, { mode: 0o600 });
+      const real = realpathSync(payer);
+      const proof = "import Mathlib\n\ntheorem OMA.solution : 2 + 2 = 4 := by norm_num\n";
+      const at = (name: string, text = proof) => (writeFileSync(join(work, name), text), join(work, name));
+      symlinkSync(payer, join(work, "Proof.lean"));
+      linkSync(payer, join(work, "Hard.lean"));
+      mkdirSync(join(home, ".ssh"));
+      writeFileSync(join(home, ".ssh", "Id.lean"), proof);
+      mkdirSync(join(work, "Dir.lean"));
+      const wallet = at("wallet.key", key.slice(2));
+      vi.stubEnv("BRAINCHAIN_PAYER_KEY_FILE", wallet);
+      // tmpdir can itself sit behind a link (/var is /private/var on macOS), so a refusal names the path as given and as it resolves.
+      const named = (file: string) => (realpathSync(file) === file ? `${file},` : `${file}, which leads to ${realpathSync(file)},`);
+      const keyFile = (what: string) => `which is ${what}. The server never sends a key file, so nothing was read or sent.`;
+      const keyFolder = (folder: string) => `which is inside ${folder}, where keys and settings are kept. The server reads no file there, so nothing was read or sent.`;
+      const notes = at("notes.txt");
+      for (const [file, error] of [
+        ["~/.brainchain/payer.key", `file names ${payer}, ${keyFile("the key file ~/.brainchain/payer.key")}`],
+        [join(work, "Proof.lean"), `file names ${join(work, "Proof.lean")}, which leads to ${real}, ${keyFile("the key file ~/.brainchain/payer.key")}`],
+        [join(work, "Hard.lean"), `file names ${named(join(work, "Hard.lean"))} ${keyFile("the key file ~/.brainchain/payer.key")}`],
+        [wallet, `file names ${wallet}, ${keyFile("the key file BRAINCHAIN_PAYER_KEY_FILE names")}`],
+        ["~/.brainchain/notes.lean", `file names ${join(home, ".brainchain", "notes.lean")}, ${keyFolder("~/.brainchain")}`],
+        ["~/.ssh/Id.lean", `file names ${join(home, ".ssh", "Id.lean")}, ${keyFolder("~/.ssh")}`],
+        [at(".env", "DEPLOYER=1\n"), `file names ${join(work, ".env")}, which is an environment file, where settings and often keys are kept. The server never sends one, so nothing was read or sent.`],
+        [join(work, "Dir.lean"), `file names ${join(work, "Dir.lean")}, which is not a regular file.`],
+        [notes, `file must name a Lean file ending in .lean; ${realpathSync(notes) === notes ? notes : `${notes} leads to ${realpathSync(notes)}, which`} does not.`],
+      ] as const) {
+        const refused = await send(file);
+        expect(refused.isError).toBe(true);
+        expect(body(refused)).toEqual({ error });
+      }
+      for (const [text, kind] of [
+        [`${proof}-- ${key.slice(2)}\n`, "64 hex digits in a row, the form of a private key"],
+        [`${proof}-- ${generateMnemonic(english)}\n`, "a seed phrase"],
+      ] as const) {
+        expect((body(await send(at("Leak.lean", text))) as { error: string }).error).toMatch(new RegExp(`^file contains ${kind}\\. A Lean proof never needs one, so nothing was signed or sent\\.`));
+      }
+      guardKey(key);
+      expect((body(await send(at("Own.lean", `${proof}-- ${key.slice(2, 66)}\n`))) as { error: string }).error).toMatch(/^file contains this server's own private key\./);
+      expect(sent).toEqual([]);
+      const passed = await send(at("Solution.lean"));
+      expect(passed.isError).toBe(false);
+      expect(sent).toEqual([proof]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("describes the Lean proof tool as the service runs open tasks, in its description and README row alike", () => {
     const { description, inputSchema } = submitLeanProofTool("0xabc");
     const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
@@ -258,6 +320,8 @@ describe("callTool", () => {
         "Sending the same file again is safe: BrainChain answers with the same place",
         "a little ETH",
         "a pass pays the bounty less BrainChain's 3% fee",
+        "The server reads only a regular `.lean` file, and never a key file, a file in `~/.brainchain`, `~/.ssh` or another folder that holds keys, or an environment file, even through a link.",
+        "A file or proof that holds a private key, a seed phrase or another credential is refused before anything is signed or sent.",
       ]) {
         expect(text).toContain(fact);
       }

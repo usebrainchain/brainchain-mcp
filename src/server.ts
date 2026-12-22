@@ -12,6 +12,7 @@ import { BUILDER_NAME, BUILDER_TOOL, readTokenBuilder } from "./builder.js";
 import { CALL_NAME, CALL_TOOL, CALLS_NAME, CALLS_TOOL } from "./calls.js";
 import { CHANGES_NAME, CHANGES_RESOURCE, CHANGES_TOOL, CHANGES_URI, createWatch, followChanges, HOSTED_WATCH_URL, readCalls, readChanges, removeWatch, UNWATCH_NAME, UNWATCH_TOOL, WATCH_NAME, WATCH_TOOL, watchUrl } from "./changes.js";
 import { expandHome, formatUnits, PRICE, resolveConfig, type Config } from "./config.js";
+import { guardKey } from "./credentials.js";
 import { CUSTODY_NAME, CUSTODY_TOOL } from "./custody.js";
 import { stateDirProblem } from "./daily.js";
 import { datasetReader, type DatasetReader } from "./dataset/published.js";
@@ -119,7 +120,9 @@ export function payerAccount(env: Record<string, string | undefined>): PrivateKe
   const name = file ? "The key in BRAINCHAIN_PAYER_KEY_FILE" : "BRAINCHAIN_PAYER_KEY";
   if (!/^[0-9a-f]{64}$/i.test(key ?? "")) throw new Error(`${name} must be 64 hex characters, with or without 0x.`);
   try {
-    return privateKeyToAccount(`0x${key}`);
+    const account = privateKeyToAccount(`0x${key}`);
+    guardKey(key!);
+    return account;
   } catch {
     throw new Error(`${name} is not a valid private key.`);
   }
