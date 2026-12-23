@@ -1,0 +1,25 @@
+{
+  "name": "brainchain-erc8183-job",
+  "private": true,
+  "description": "Both sides of an ERC-8183 job on Base that BrainChain evaluates: open it, fund it, deliver, have it judged, appeal and settle.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "job": "node src/main.ts",
+    "typecheck": "tsc",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@x402/evm": "2.30.0",
+    "@x402/fetch": "2.30.0",
+    "viem": "^2.58.10"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.0"
+  }
+}

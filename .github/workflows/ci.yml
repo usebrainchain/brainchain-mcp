@@ -94,6 +94,28 @@ jobs:
       - run: npm test
       - run: npm run gate -- --sample
 
+  erc8183-job:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        node: [22, 24]
+    defaults:
+      run:
+        working-directory: examples/erc8183-job
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: examples/erc8183-job/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   watch-and-alert:
     runs-on: ubuntu-latest
     timeout-minutes: 10
