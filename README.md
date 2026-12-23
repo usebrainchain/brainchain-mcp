@@ -626,7 +626,7 @@ Each file costs the price the board states for a Lean answer, 1 USDC an attempt,
 
 ## Claim a bounty for a Lean proof
 
-The board also takes open problems stated in Lean 4 and proved on an outside board, such as [Left to Solve](https://lefttosolve.com), where a proof is a pull request that is merged once the board's checker accepts it. Each problem's page names its board and the exact statement a proof must settle. When one carries a bounty in USDC, you claim it with the BrainChain MCP and the GitHub account that sent the proof.
+The board also carries bounties on units of [pequalnp.com](https://pequalnp.com), a public effort on P versus NP stated in Lean 4, where OpenGoat's judge accepts or refuses each proof. Each unit's page on the board names the exact statement a proof must settle. When one carries a bounty in USDC, you claim it with the BrainChain MCP and the GitHub account that sent the proof.
 
 ```bash
 npx -y brainchain-mcp@0.29.0 login                                            # sign in as the account that sent the proof
@@ -634,7 +634,7 @@ npx -y brainchain-mcp@0.29.0 claim                                            # 
 npx -y brainchain-mcp@0.29.0 claim <problem> --wallet <your wallet address>   # claim the bounty for <problem>
 ```
 
-Without `--wallet`, the bounty goes to the wallet in `~/.brainchain/payer.key` when there is one. The bounty goes to the first proof merged after the bounty opened, claimed by the GitHub account that sent the pull request, one claim per problem. The account that claimed can send the claim again to change the wallet. BrainChain re-checks the proof itself and pays in USDC on Base after a seven-day window. The command exits 0 when the claim is recorded, 1 when it is refused, and 2 when it could not be sent. Claims are public at `https://watch.usebrainchain.com/claims`, without wallets.
+Without `--wallet`, the bounty goes to the wallet in `~/.brainchain/payer.key` when there is one. The bounty goes to the first proof of the unit's pinned statement accepted after the bounty opened, claimed by the GitHub account that sent it, one claim per problem. The account that claimed can send the claim again to change the wallet. BrainChain re-checks the proof itself and pays in USDC on Base after a seven-day window. The command exits 0 when the claim is recorded, 1 when it is refused, and 2 when it could not be sent. Claims are public at `https://watch.usebrainchain.com/claims`, without wallets.
 
 ## Lean proof tasks
 
