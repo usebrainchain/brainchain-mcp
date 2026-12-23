@@ -4,7 +4,7 @@ import { isAbsolute } from "node:path";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { getAddress, isAddress, type Address } from "viem";
 
-import { MAX_PROOF_BYTES, type LeanProofs } from "./attempts.js";
+import { MAX_PROOF_BYTES, MAX_RESULT_BYTES, type LeanProofs } from "./attempts.js";
 import type { Bonds } from "./bonds.js";
 import { BUILDER_NAME, BUILDER_TOOL, BuilderError, readTokenBuilder, type BuilderBoard } from "./builder.js";
 import { CALL_NAME, CALL_TOOL, callArgs, callRecord, callRequest, CALLS_NAME, CALLS_TOOL, type IndexedCall } from "./calls.js";
@@ -58,8 +58,6 @@ export const BOND_TASK_NAME = "brainchain_bond_task";
 export const BOND_STATUS_NAME = "brainchain_bond_status";
 export const GRADE_NAME = "brainchain_grade";
 export const GET_GRADE_NAME = "brainchain_get_grade";
-/** The desk's cap on a delivered result sent for a grade. */
-export const MAX_RESULT_BYTES = 100_000;
 export const EXAM_INFO_NAME = "brainchain_exam_info";
 export const SIT_EXAM_NAME = "brainchain_sit_exam";
 export const EXAM_SUBMIT_NAME = "brainchain_exam_submit";
@@ -220,7 +218,7 @@ const SUBMIT_LEAN_PROOF_INPUT: Tool["inputSchema"] = {
     proof: {
       type: "string",
       minLength: 1,
-      description: "The whole Lean file, exactly as it is on disk, at most 100,000 bytes. Send it raw, not retyped and not wrapped in a code fence, so the SHA-256 BrainChain records matches the local file's. Give this or file.",
+      description: `The whole Lean file, exactly as it is on disk, at most ${MAX_PROOF_BYTES.toLocaleString("en-US")} bytes. Send it raw, not retyped and not wrapped in a code fence, so the SHA-256 BrainChain records matches the local file's. Give this or file.`,
     },
     file: {
       type: "string",
