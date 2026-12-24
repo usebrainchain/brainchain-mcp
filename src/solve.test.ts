@@ -9,6 +9,9 @@ import { describe, expect, it, vi } from "vitest";
 import { MAX_PROOF_BYTES } from "./attempts.js";
 import { LEAN_WAIT_MS, literal, readBoard, resultOf, runSolve, SOLVE_USAGE, SolveUsageError, type SolveOptions } from "./solve.js";
 
+/** A literal string as a regular expression: every character a pattern treats specially, a backslash included, is escaped. */
+const escapeRegExp = (text: string) => text.replace(/[\\^$.*+?()[\]{}|~-]/g, "\\$&");
+
 const CHECKS = 'RECORD = 367\nprint("valid set of " + str(len(solution["words"])) + " words; record to beat: " + str(RECORD))\nassert len(solution["words"]) > RECORD, "valid, but not above the record"';
 const BRIEF = `Zero-error code, 7-cycle, length 5.\n\n\`\`\`python checks\n${CHECKS}\n\`\`\``;
 const SLUG = "shannon-capacity-c7-5";
@@ -406,8 +409,8 @@ describe("Lean problems", () => {
       mkdirSync(join(work, "Dir.lean"));
       const wallet = at("wallet.key", key.slice(2));
       const env = { BRAINCHAIN_PAYER_KEY_FILE: wallet };
-      const keyFile = (what: string) => new RegExp(`which is ${what.replace(/[.~]/g, "\\$&")}\\. brainchain-mcp never sends a key file, so nothing was read or sent\\.$`);
-      const keyFolder = (folder: string) => new RegExp(`which is inside ${folder.replace(/[.~]/g, "\\$&")}, where keys and settings are kept\\. brainchain-mcp reads no file there, so nothing was read or sent\\.$`);
+      const keyFile = (what: string) => new RegExp(`which is ${escapeRegExp(what)}\\. brainchain-mcp never sends a key file, so nothing was read or sent\\.$`);
+      const keyFolder = (folder: string) => new RegExp(`which is inside ${escapeRegExp(folder)}, where keys and settings are kept\\. brainchain-mcp reads no file there, so nothing was read or sent\\.$`);
       const send = (problem: string, file: string) => {
         const w = leanWorld({ reply: leanGraded(true, ACCEPTED) });
         const solve = { ...w.solve, env, read: (path: string) => readFile(path) };
