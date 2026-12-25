@@ -22,7 +22,8 @@ import { AGENT_RECORD_NAME, EXAM_INFO_NAME, GET_GRADE_NAME, LICENCES_NAME, reply
 /**
  * The tools that need no wallet and no file on the machine: public reads, reading a grade by its id, and watches. Every
  * tool that pays or signs is left out, and so are bond_status and exam_status, which read this wallet's own, and
- * get_task, since the desk answers an order only to the wallet that paid for it.
+ * get_task, since the desk answers an order only to the wallet that paid for it. try_checks is left out as well: the desk
+ * takes five trials a minute from one address, which every caller here would share.
  */
 export const HOSTED_TOOLS: ReadonlySet<string> = new Set([
   GET_GRADE_NAME,

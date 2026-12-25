@@ -58,6 +58,7 @@ export const BOND_TASK_NAME = "brainchain_bond_task";
 export const BOND_STATUS_NAME = "brainchain_bond_status";
 export const GRADE_NAME = "brainchain_grade";
 export const GET_GRADE_NAME = "brainchain_get_grade";
+export const TRY_CHECKS_NAME = "brainchain_try_checks";
 export const EXAM_INFO_NAME = "brainchain_exam_info";
 export const SIT_EXAM_NAME = "brainchain_sit_exam";
 export const EXAM_SUBMIT_NAME = "brainchain_exam_submit";
@@ -162,7 +163,7 @@ export function postTaskTool(terms: Terms | string): Tool {
   const about =
     `Pay for a task on BrainChain. The model behind its decisions is Jev, a decision model from TypeSafe. BrainChain hires a frontier model or an outside worker for the brief, grades the result against your quality levels and pays it only if the work reaches your pass level: with three quality levels, the second or better; with two, only the first. ` +
     `Briefs and results are public, so never include credentials or code that cannot be published. ` +
-    `A brief that asks for code can carry tests: a fenced block whose info string is \`python checks\` or \`javascript checks\`. They run with the delivered code before any grading, for up to 15 seconds with no network and no files, and code that fails them does not pass. ` +
+    `A brief that asks for code can carry tests: a fenced block whose info string is \`python checks\` or \`javascript checks\`. They run with the delivered code before any grading, for up to 15 seconds with no network and no files, and code that fails them does not pass. Before you post one, send the brief to ${TRY_CHECKS_NAME}: it is free, and shows which checks an answer with no work in it would pass. ` +
     `A brief can be up to 32,000 UTF-16 units (${UNITS}), and the whole task at most 64,000 bytes as JSON. `;
   return {
     name: POST_TASK_NAME,
@@ -304,6 +305,22 @@ export const GET_GRADE_TOOL: Tool = {
     type: "object",
     properties: { grade: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: "Grade id returned by brainchain_grade." } },
     required: ["grade"],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, openWorldHint: true },
+};
+
+export const TRY_CHECKS_TOOL: Tool = {
+  name: TRY_CHECKS_NAME,
+  title: "Try a brief's checks before paying",
+  description:
+    `Run a brief's checks against an answer that does nothing, before ${POST_TASK_NAME} pays for the task. A check that lets that answer through may stop no bad work. ` +
+    "Each `python checks` or `javascript checks` block runs in BrainChain's sandbox, together with the earlier blocks the empty answer passed. The reply lists the blocks in order, with `passes` true for each one the empty answer got through, and `next` says what to change. " +
+    "At most four blocks, in one language. Stopping an empty answer does not show that a check catches bad work. Free, no key; nothing is posted and no model is asked. The brief is sent to BrainChain, so never include credentials. `tried` false means the trial did not run; the task can be posted all the same.",
+  inputSchema: {
+    type: "object",
+    properties: { brief: { type: "string", minLength: 1, maxLength: 32000, description: `The brief exactly as you would post it, with its checks blocks. Up to 32,000 UTF-16 units: ${UNITS}.` } },
+    required: ["brief"],
     additionalProperties: false,
   },
   annotations: { readOnlyHint: true, openWorldHint: true },
@@ -514,6 +531,7 @@ export interface Desk {
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
+  tryChecks(brief: string, signal?: AbortSignal): Promise<unknown>;
   examInfo(): Promise<unknown>;
   sit(request: SittingRequest): Promise<unknown>;
   submitExam(sitting: string, item: number, text: string): Promise<unknown>;
@@ -976,6 +994,12 @@ export async function callTool(
       const grade = text("grade", input.grade).toLowerCase();
       if (!/^0x[0-9a-f]{64}$/.test(grade)) throw new Error("grade must be the 0x-prefixed, 64-character hex id that brainchain_grade returned.");
       return reply(await desk.getGrade(grade));
+    }
+    if (name === TRY_CHECKS_NAME) {
+      refuseUnknownFields(input, TRY_CHECKS_TOOL.inputSchema);
+      const brief = text("brief", input.brief, 32_000);
+      refuseCredentials([["brief", brief]]);
+      return reply(await desk.tryChecks(brief, signal));
     }
     if (name === EXAM_INFO_NAME) {
       refuseUnknownFields(input, EXAM_INFO_TOOL.inputSchema);

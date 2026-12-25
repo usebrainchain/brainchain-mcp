@@ -78,6 +78,8 @@ export interface DeskOptions {
   /** Reads the paying wallet's balance and, for USDG, its Permit2 allowance, to explain a refused payment. */
   funds?: () => Promise<Funds>;
   postTimeoutMs?: number;
+  /** How long a trial of a brief's checks may take: under the 60 seconds many clients wait for a reply. */
+  trialTimeoutMs?: number;
   /** How long a paid sitting the desk has not opened yet waits before the same request is sent again. */
   askAgainMs?: number;
   /** The budget and daily limit, shared with whatever else spends from the wallet; made here when absent. */
@@ -1016,18 +1018,66 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     return { ...view, ...gradeGuidance(view) };
   }
 
+  /** Has the desk run a brief's checks against an answer that does nothing. Free, and no post waits for it. */
+  async function tryChecks(brief: string, cancel?: AbortSignal): Promise<unknown> {
+    const deadline = AbortSignal.timeout(options.trialTimeoutMs ?? 50_000);
+    const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
+    const later = (error: string, retryAfterSeconds: number) => ({ tried: false, error, next: "Nothing was learned about the checks. Try again after retryAfterSeconds, or post the task without a trial.", retryAfterSeconds });
+    let response: Response;
+    let view: Record<string, unknown> | undefined;
+    try {
+      response = await fetchImpl(`${config.desk}/checks/trial`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ brief }), signal });
+      view = await until(signal, jsonObject(response));
+    } catch (error) {
+      return later(`The desk did not answer the trial (${firstLine(error)}).`, 60);
+    }
+    if (response.status === 404) throw new Error(`The desk at ${config.desk} does not run checks before a task is paid for. The task can still be posted, and its checks run on the delivered work.`);
+    if (response.status >= 500 || RETRY_LATER.has(response.status)) return later(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`, retryAfter(response) ?? 60);
+    if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`);
+    const next = trialGuidance(view?.checks);
+    return next ? { tried: true, ...view, next } : later("The desk's reply could not be read.", 60);
+  }
+
   /** A grade paid for this server from elsewhere, such as BrainChain's free checks, read back like one it paid itself. */
   function track(id: string): void {
     paid.set(keyed("grade", id), { at: Date.now(), forget: () => {} });
   }
 
-  return { post, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
+  return { post, get, grade, getGrade, tryChecks, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
 }
 
 /** A payment the wallet's own limits or the desk turned down, so nothing was charged and sending it again changes nothing yet. */
 export class PaymentRefused extends Error {}
 
 export class NoGrade extends Error {}
+
+interface TrialBlock {
+  passes?: unknown;
+  outcome?: unknown;
+  exception?: unknown;
+}
+
+/** What a trial's outcomes mean for the brief, by block number from 1; undefined when they are not a trial's. */
+export function trialGuidance(checks: unknown): string | undefined {
+  if (!Array.isArray(checks) || checks.length === 0) return undefined;
+  if (!checks.every((block: TrialBlock | null) => typeof block?.passes === "boolean")) return undefined;
+  const blocks = checks as TrialBlock[];
+  const which = (test: (block: TrialBlock) => boolean) => blocks.flatMap((block, i) => (test(block) ? [i + 1] : []));
+  const named = (numbers: number[]) => `${numbers.length === 1 ? "Checks block" : "Checks blocks"} ${numbers.join(", ").replace(/, (\d+)$/, " and $1")}`;
+  const passed = which((block) => block.passes === true);
+  const broken = which((block) => block.exception === "SyntaxError");
+  const slow = which((block) => block.outcome === "timed out");
+  const said = [
+    passed.length === blocks.length
+      ? "An answer with no work in it passes every check in this brief, so the checks would stop no work that runs. Rewrite them before you post the task."
+      : passed.length > 0
+        ? `${named(passed)} let an answer with no work in it through. That is expected of a block that only defines helpers; rewrite one meant to test the work.`
+        : "",
+    broken.length > 0 ? `${named(broken)} stopped with a SyntaxError, which usually means the checks do not parse and would refuse correct work too.` : "",
+    slow.length > 0 ? `${named(slow)} ran out of time on an answer with no work in it, and may do so on correct work too.` : "",
+  ].filter(Boolean);
+  return said.length > 0 ? said.join(" ") : "Every checks block stops an answer with no work in it. A check can do that and still miss bad work, so also run yours against a wrong answer of your own.";
+}
 
 /** What this server pays the desk for. A task and a grade are read back at a route of their own; a sitting is asked for again with its payment. */
 type Kind = "task" | "grade" | "exam";
