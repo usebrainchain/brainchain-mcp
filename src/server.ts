@@ -42,6 +42,8 @@ import {
   examSubmitTool,
   GET_GRADE_NAME,
   GET_GRADE_TOOL,
+  ANSWER_QUESTION_NAME,
+  answerQuestionTool,
   GET_TASK_NAME,
   getTaskTool,
   GRADE_NAME,
@@ -68,6 +70,7 @@ export const PERMIT2 = "0x000000000022D473030F116dDEE9F6B43aC78BA3";
 
 export const INSTRUCTIONS =
   `Post a task with ${POST_TASK_NAME}, then read it with ${GET_TASK_NAME} and the order id it returns, waiting retryAfterSeconds between reads until done is true. ` +
+  `If a read shows a question without an answer, the hired worker asked it: answer from the brief with ${ANSWER_QUESTION_NAME}, once and before the work is delivered. ` +
   `If a post returns possiblyCharged, do not post the task again: read the order instead. ` +
   `A rejected task stays not done until its refund is sent, which can take hours: say so as soon as next does, then read the order once more after retryAfterSeconds. ` +
   `Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when state reads refund-failed and next says who to write to; pass that on. ` +
@@ -277,6 +280,7 @@ interface Wiring {
   proofTool: Tool;
   gradeTool: Tool;
   getTaskTool: Tool;
+  answerTool: Tool;
   examTools: Tool[];
   refused: Map<string, string>;
 }
@@ -290,7 +294,7 @@ function unreadable(problem: string): Wiring {
     throw new Error(problem);
   };
   return {
-    desk: { post: refuse, get: refuse, grade: refuse, getGrade: refuse, examInfo: refuse, sit: refuse, submitExam: refuse, examStatus: refuse, licences: refuse, agentRecord: refuse },
+    desk: { post: refuse, get: refuse, answer: refuse, grade: refuse, getGrade: refuse, examInfo: refuse, sit: refuse, submitExam: refuse, examStatus: refuse, licences: refuse, agentRecord: refuse },
     terms: problem,
     bonds: { bond: refuse, status: refuse },
     bondTools: bondTools({}, undefined, { invalid: { bond: problem, status: problem } }),
@@ -298,9 +302,10 @@ function unreadable(problem: string): Wiring {
     proofTool: submitLeanProofTool(undefined, problem),
     gradeTool: gradeTool(problem),
     getTaskTool: getTaskTool(problem),
+    answerTool: answerQuestionTool(problem),
     examTools: examTools(problem, problem),
     refused: new Map(
-      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
+      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, ANSWER_QUESTION_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
     ),
   };
 }
@@ -351,11 +356,11 @@ export function deskFor(env: Record<string, string | undefined>, version: string
   // What the descriptions promise for a setting that cannot be used: a tool the setting stops answers with it
   // and touches nothing else. A setting only payments read stops the tools that pay, and so does a refused
   // state folder, which could still take a write or hang on one. Reading a bond, delivering an exam item and
-  // sending a Lean proof need the key and no record, and so does reading an order, which only the wallet that paid
+  // sending a Lean proof and answering a worker need the key and no record, and so does reading an order, which only the wallet that paid
   // may do: only a key problem stops those.
   const refused = new Map<string, string>();
   if (problem) for (const name of [POST_TASK_NAME, POST_LEAN_PROOF_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
-  if (keyProblem) for (const name of [GET_TASK_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
+  if (keyProblem) for (const name of [GET_TASK_NAME, ANSWER_QUESTION_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
   // With no wallet at all, and BrainChain's own desk, a GitHub sign-in grades through the free checks. A server with a wallet always pays from it.
   let free: Wiring["free"];
   let signIn: string | undefined;
@@ -389,6 +394,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     terms,
     gradeTool: gradeTool(terms),
     getTaskTool: getTaskTool(keyProblem),
+    answerTool: answerQuestionTool(keyProblem),
     examTools: examTools(terms, keyProblem),
     bonds: createBonds({ config, signer: payer, limits }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
@@ -462,7 +468,7 @@ export interface Wired {
  * watcher that serves the hosted endpoint has set its own.
  */
 export function wire(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}, hosted = false): Wired {
-  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, examTools: examToolList, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
+  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, answerTool, examTools: examToolList, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
   const problem = typeof terms === "string" ? terms : terms.problem;
   const log = options.log ?? console.error;
   if (problem) log(`brainchain-mcp has an invalid setting: ${problem}`);
@@ -513,6 +519,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     postLeanProofTool(terms),
     proofTool,
     getTaskToolDef,
+    answerTool,
     gradeToolDef,
     GET_GRADE_TOOL,
     PREMIUMS_TOOL,

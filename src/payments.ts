@@ -68,6 +68,12 @@ export function readMessage(chainId: number, order: string, expires: number): st
   return `BrainChain read v1\nchain ${chainId}\norder ${id}\nroute GET /x402/tasks/${id}\nexpires ${expires}`;
 }
 
+/** What the wallet that paid signs to answer its worker's question: the order and the hash of exactly the answer it sends. */
+export function answerMessage(chainId: number, order: string, answer: string): string {
+  const id = order.toLowerCase();
+  return `BrainChain answer v1\nchain ${chainId}\norder ${id}\nroute POST /x402/tasks/${id}/answer\nhash ${keccak256(toBytes(answer))}`;
+}
+
 export interface DeskOptions {
   config: Config;
   /** A function is called when a payment is about to be signed, so a desk can exist before its key does. */
@@ -982,6 +988,34 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     return { ...view, ...guidance(view, config) };
   }
 
+  /** The desk keeps an order's first answer and confirms the same one again, so an answer it did not confirm is safe to resend. */
+  async function answer(order: string, words: string): Promise<unknown> {
+    const signature = await account().signMessage({ message: answerMessage(config.brainchainId, order, words) });
+    const unconfirmed = (cause: string, after = 30) => ({
+      order,
+      error: `${cause} The answer may have arrived. Send exactly the same answer again after retryAfterSeconds: it is kept once.`,
+      retryAfterSeconds: after,
+    });
+    let response: Response;
+    try {
+      response = await fetchImpl(`${endpoint}/${order}/answer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ answer: words, signature }),
+        redirect: "error",
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (error) {
+      return unconfirmed(`BrainChain did not confirm the answer (${firstLine(error)}).`);
+    }
+    const reply = await jsonObject(response);
+    if (response.ok && reply?.answer === words) return { ...reply, next: "Answered. The worker and BrainChain's judges read it with the brief. Follow the task with brainchain_get_task." };
+    if (response.ok || response.status >= 500 || RETRY_LATER.has(response.status)) return unconfirmed(`BrainChain answered ${response.status}.`, retryAfter(response));
+    if (typeof reply?.error === "string") throw new Error(reply.error);
+    if (response.status === 404) throw new Error("BrainChain does not take answers on this network yet.");
+    throw new Error(`BrainChain answered ${response.status}.`);
+  }
+
   /** A grade's verdict as the desk keeps it; reading it is free and needs no key. */
   async function getGrade(id: string): Promise<unknown> {
     let response: Response;
@@ -1021,7 +1055,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     paid.set(keyed("grade", id), { at: Date.now(), forget: () => {} });
   }
 
-  return { post, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
+  return { post, get, answer, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
 }
 
 /** A payment the wallet's own limits or the desk turned down, so nothing was charged and sending it again changes nothing yet. */
@@ -1169,6 +1203,9 @@ export interface Guidance {
   retryAfterSeconds?: number;
 }
 
+/** Whether an order shows a question from its worker that nobody has answered. */
+const unanswered = (question: unknown) => typeof question === "object" && question !== null && "question" in question && !("answer" in question);
+
 /** What the order means for the caller, and when to look again. Every state and status pair is in payments.test.ts. */
 export function guidance(view: Record<string, unknown>, config: Pick<Config, "terms">, now = Date.now()): Guidance {
   const task = (view.task ?? {}) as { status?: string; accepted?: boolean; due?: { by?: unknown } };
@@ -1222,6 +1259,12 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
       return wait(30, "The payment may have gone through; BrainChain is checking it against the chain. Do not post the task again.");
     case "refunding":
       return wait(60, `${why}${refunding}`);
+  }
+
+  // The order's copy of the task can trail the board, so a question may show here before the hire does.
+  if (unanswered(view.question) && [undefined, "none", "open", "hired"].includes(task.status)) {
+    const late = task.status === "hired" ? unless("the work is not delivered") : "";
+    return wait(60, `The worker asked about the brief: read question, then answer it with brainchain_answer_question. The worker may deliver at any time, and no answer is taken after that.${late}`);
   }
 
   switch (task.status) {
