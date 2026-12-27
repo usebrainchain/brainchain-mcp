@@ -14,6 +14,7 @@ import { SERVE_LIMITS, serveEvents, type ServeLimits } from "./watch/serve.js";
 
 const GRADE = `0x${"ab".repeat(32)}`;
 const KEYLESS = [
+  "brainchain_compare_tasks",
   "brainchain_get_grade",
   "brainchain_stock_premiums",
   "brainchain_custody_additions",
@@ -74,6 +75,14 @@ const text = (result: Awaited<ReturnType<Client["callTool"]>>) => (result.conten
 const post = (base: string, body: string) => fetch(`${base}/mcp`, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body });
 
 describe("the hosted BrainChain MCP at /mcp", () => {
+  it("compares tasks by number only, since an order needs the wallet that paid", async () => {
+    const { connect, desk } = await serving();
+    const result = await (await connect()).callTool({ name: "brainchain_compare_tasks", arguments: { tasks: ["1", GRADE] } });
+    expect(result.isError).toBe(true);
+    expect((result.content as { text: string }[])[0]!.text).toContain("Name each task by its number");
+    expect(desk).toEqual([]);
+  });
+
   it("lists exactly the tools that need no wallet, and says how to pay with the local package", async () => {
     const { connect } = await serving();
     const client = await connect();

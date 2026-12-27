@@ -8,6 +8,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult } fr
 import { BUILDER_NAME } from "./builder.js";
 import { CALLS_NAME } from "./calls.js";
 import { CHANGES_NAME, UNWATCH_NAME, WATCH_NAME } from "./changes.js";
+import { COMPARE_NAME } from "./compare.js";
 import { CUSTODY_NAME } from "./custody.js";
 import { MAKERS_NAME } from "./makers.js";
 import { MARKET_CAP_NAME } from "./marketcap.js";
@@ -25,6 +26,7 @@ import { AGENT_RECORD_NAME, EXAM_INFO_NAME, GET_GRADE_NAME, LICENCES_NAME, reply
  * get_task, since the desk answers an order only to the wallet that paid for it.
  */
 export const HOSTED_TOOLS: ReadonlySet<string> = new Set([
+  COMPARE_NAME,
   GET_GRADE_NAME,
   PREMIUMS_NAME,
   CUSTODY_NAME,
@@ -45,7 +47,7 @@ export const HOSTED_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 export const hostedInstructions = (version: string) =>
-  `This is the hosted BrainChain MCP: it reads public data on Robinhood Chain tokens and BrainChain's grades and agent records, and sets up watches, with no key. ` +
+  `This is the hosted BrainChain MCP: it reads public data on Robinhood Chain tokens and BrainChain's grades, tasks and agent records, and sets up watches, with no key. ` +
   `Hiring a model, reading its order and grading work need a wallet that the local package keeps on your operator's machine, set up with \`npx -y brainchain-mcp@${version} init\`. ` +
   `For two free grades without a wallet, your operator runs \`npx -y brainchain-mcp@${version} login\` and adds the local server with the line it prints.`;
 
@@ -99,6 +101,8 @@ export function hostedMcp(version: string, options: { fetch?: typeof fetch; log?
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const { name, arguments: args } = request.params;
       if (!HOSTED_TOOLS.has(name)) return reply({ error: `Unknown tool: ${name}. The hosted BrainChain MCP has no tool that pays or signs; those need the local package, brainchain-mcp.` }, true);
+      if (name === COMPARE_NAME && Array.isArray(args?.tasks) && args.tasks.some((task) => typeof task === "string" && /^\s*0x/i.test(task)))
+        return reply({ error: "The hosted BrainChain MCP has no wallet, and an order is read with the wallet that paid for it. Name each task by its number, or use the local package, brainchain-mcp." }, true);
       let timer: NodeJS.Timeout | undefined;
       const late = new Promise<CallToolResult>((resolve) => {
         timer = setTimeout(() => resolve(reply({ error: `${name} took longer than ${CALL_MS / 1000} seconds to answer. Try again in a minute.` }, true)), CALL_MS);

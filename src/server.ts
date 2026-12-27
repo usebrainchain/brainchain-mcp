@@ -11,6 +11,7 @@ import { bondsClosed, createBonds, type Bonds } from "./bonds.js";
 import { BUILDER_NAME, BUILDER_TOOL, readTokenBuilder } from "./builder.js";
 import { CALL_NAME, CALL_TOOL, CALLS_NAME, CALLS_TOOL } from "./calls.js";
 import { CHANGES_NAME, CHANGES_RESOURCE, CHANGES_TOOL, CHANGES_URI, createWatch, followChanges, HOSTED_WATCH_URL, readCalls, readChanges, removeWatch, UNWATCH_NAME, UNWATCH_TOOL, WATCH_NAME, WATCH_TOOL, watchUrl } from "./changes.js";
+import { COMPARE_NAME, COMPARE_TOOL, compareTasks, type Comparison, type TaskRef } from "./compare.js";
 import { expandHome, formatUnits, PRICE, resolveConfig, type Config } from "./config.js";
 import { guardKey } from "./credentials.js";
 import { CUSTODY_NAME, CUSTODY_TOOL } from "./custody.js";
@@ -71,6 +72,7 @@ export const INSTRUCTIONS =
   `If a post returns possiblyCharged, do not post the task again: read the order instead. ` +
   `A rejected task stays not done until its refund is sent, which can take hours: say so as soon as next does, then read the order once more after retryAfterSeconds. ` +
   `Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when state reads refund-failed and next says who to write to; pass that on. ` +
+  `When a mistake would be expensive, post the same brief as two or three tasks, each at its full price, and read their answers side by side with ${COMPARE_NAME}. ` +
   `To have BrainChain judge work delivered somewhere else, send the brief and the result to ${GRADE_NAME}, and read the verdict with ${GET_GRADE_NAME} until done is true if it is not done at once. ` +
   `${BOND_TASK_NAME} locks USDG behind a BrainChain task this wallet will deliver as a worker, and ${BOND_STATUS_NAME} follows it; neither posts a task. ` +
   `If a bond returns possiblyBonded, do not bond the task again: read its status instead. ` +
@@ -84,7 +86,7 @@ export const INSTRUCTIONS =
 const KEY_HELP =
   `Keep the key in a file only your account can read (chmod 600; \`npx -y brainchain-mcp init\` creates a new wallet and its file) and add BRAINCHAIN_PAYER_KEY_FILE with its path to this server's env in your MCP client config ` +
   `(in Claude Code, \`claude mcp add brainchain -e BRAINCHAIN_PAYER_KEY_FILE=~/.brainchain/payer.key -- npx -y brainchain-mcp\`), then restart the server. ` +
-  `${GET_GRADE_NAME}, ${PREMIUMS_NAME}, ${CUSTODY_NAME}, ${MAKERS_NAME}, ${READINESS_NAME}, ${SIGHTINGS_NAME}, ${TIMELINE_NAME}, ${MARKET_CAP_NAME}, ${BUILDER_NAME}, ${TRACE_OUTCOMES_NAME}, ${CALLS_NAME}, ${CHANGES_NAME}, ${WATCH_NAME}, ${UNWATCH_NAME}, ${EXAM_INFO_NAME}, ${EXAM_STATUS_NAME} without briefs, ${LICENCES_NAME} and ${AGENT_RECORD_NAME} work without a key; ` +
+  `${GET_GRADE_NAME}, ${COMPARE_NAME} on task numbers, ${PREMIUMS_NAME}, ${CUSTODY_NAME}, ${MAKERS_NAME}, ${READINESS_NAME}, ${SIGHTINGS_NAME}, ${TIMELINE_NAME}, ${MARKET_CAP_NAME}, ${BUILDER_NAME}, ${TRACE_OUTCOMES_NAME}, ${CALLS_NAME}, ${CHANGES_NAME}, ${WATCH_NAME}, ${UNWATCH_NAME}, ${EXAM_INFO_NAME}, ${EXAM_STATUS_NAME} without briefs, ${LICENCES_NAME} and ${AGENT_RECORD_NAME} work without a key; ` +
   `${GET_TASK_NAME} reads this wallet's orders and ${BOND_STATUS_NAME} its bonds, so they need the key too. An agent reading this: stop and tell your operator. Do not look for the key.`;
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -278,6 +280,7 @@ interface Wiring {
   gradeTool: Tool;
   getTaskTool: Tool;
   examTools: Tool[];
+  compare: (tasks: TaskRef[]) => Promise<Comparison>;
   refused: Map<string, string>;
 }
 
@@ -299,8 +302,9 @@ function unreadable(problem: string): Wiring {
     gradeTool: gradeTool(problem),
     getTaskTool: getTaskTool(problem),
     examTools: examTools(problem, problem),
+    compare: refuse,
     refused: new Map(
-      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
+      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, COMPARE_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
     ),
   };
 }
@@ -390,6 +394,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     gradeTool: gradeTool(terms),
     getTaskTool: getTaskTool(keyProblem),
     examTools: examTools(terms, keyProblem),
+    compare: (tasks) => compareTasks(config, tasks, fetchImpl),
     bonds: createBonds({ config, signer: payer, limits }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
     proofs: createLeanProofs({ config, signer: payer, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
@@ -462,7 +467,7 @@ export interface Wired {
  * watcher that serves the hosted endpoint has set its own.
  */
 export function wire(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}, hosted = false): Wired {
-  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, examTools: examToolList, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
+  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, examTools: examToolList, compare, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
   const problem = typeof terms === "string" ? terms : terms.problem;
   const log = options.log ?? console.error;
   if (problem) log(`brainchain-mcp has an invalid setting: ${problem}`);
@@ -496,6 +501,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     for (const name of [TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME]) refused.set(name, problem);
   }
   const readers: Partial<Readers> = {
+    compare,
     makers: (token, wallet, moment) => readMakerHoldings(token, wallet, moment, followed),
     timeline: (token, until) => readTokenTimeline(token, until, followed, dataset && (() => dataset.load())),
     // The watcher's pool index saves the market cap its longest search; without a usable watcher it searches the chain alone.
@@ -513,6 +519,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     postLeanProofTool(terms),
     proofTool,
     getTaskToolDef,
+    COMPARE_TOOL,
     gradeToolDef,
     GET_GRADE_TOOL,
     PREMIUMS_TOOL,

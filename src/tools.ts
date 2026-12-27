@@ -9,7 +9,8 @@ import type { Bonds } from "./bonds.js";
 import { BUILDER_NAME, BUILDER_TOOL, BuilderError, readTokenBuilder, type BuilderBoard } from "./builder.js";
 import { CALL_NAME, CALL_TOOL, callArgs, callRecord, callRequest, CALLS_NAME, CALLS_TOOL, type IndexedCall } from "./calls.js";
 import { CHANGES_NAME, CHANGES_TOOL, changesQuery, createWatch, HOSTED_WATCH_URL, readCalls, readChanges, removeWatch, UNWATCH_NAME, UNWATCH_TOOL, unwatchArgs, WATCH_NAME, WATCH_TOOL, watchArgsOf, type ChangesQuery, type WatchRequest } from "./changes.js";
-import { expandHome, formatUnits, REPOST_AFTER_MINUTES, type Config } from "./config.js";
+import { COMPARE_NAME, COMPARE_TOOL, compareTasks, MAX_COMPARED, type Comparison, type TaskRef } from "./compare.js";
+import { expandHome, formatUnits, REPOST_AFTER_MINUTES, resolveConfig, type Config } from "./config.js";
 import { keyPlaceProblem, refuseCredentials, refuseLeanSecrets } from "./credentials.js";
 import { CUSTODY_NAME, CUSTODY_TOOL, CustodyError, DAY_MS, DEFAULT_DAYS, MAX_DAYS, named, readCustodyAdditions, readListedTokens, within, type CustodyBoard, type CustodyToken } from "./custody.js";
 import type { SymbolRow } from "./dataset/format.js";
@@ -870,6 +871,27 @@ function sittingReply(view: unknown): CallToolResult {
   return result;
 }
 
+/** Each task's work goes out as its own block, as written, after the summary that compares them. */
+function comparisonReply({ summary, works }: Comparison): CallToolResult {
+  const result = reply(summary);
+  for (const work of works) result.content.push({ type: "text", text: work });
+  return result;
+}
+
+/** A task to compare: its number, or the number the desk gives for an order this server's wallet paid. */
+async function taskRef(desk: Desk, value: unknown): Promise<TaskRef> {
+  const sent = text("Each entry of tasks", value).trim();
+  if (/^[1-9]\d{0,17}$/.test(sent)) return { id: BigInt(sent) };
+  const order = sent.toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error(`Each entry of tasks must be a task's number, such as "299", or the 0x-prefixed, 64-character hex id that ${POST_TASK_NAME} returned.`);
+  const view = (await desk.get(order)) as { taskId?: unknown; board?: unknown; error?: unknown; next?: unknown };
+  if (typeof view.taskId !== "string" || !/^[1-9]\d{0,17}$/.test(view.taskId)) {
+    const why = [view.error, view.next].filter((part) => typeof part === "string").join(" ");
+    throw new Error(`Order ${order} has no task on BrainChain to compare.${why ? ` ${why}` : ""}`);
+  }
+  return { id: BigInt(view.taskId), order, ...(typeof view.board === "string" ? { board: view.board } : {}) };
+}
+
 /** How the tools that read public sources get their answers. A test passes its own in place of any of them. */
 export interface Readers {
   /** `period` is a number of days back, or the time the period starts. */
@@ -895,6 +917,8 @@ export interface Readers {
   symbols(symbol: string): Promise<SymbolRow[]>;
   /** A wallet's calls, as the watcher read them from BrainChain's DecisionLog. */
   calls(caller: string): Promise<IndexedCall[]>;
+  /** Tasks posted with one brief, side by side. */
+  compare(tasks: TaskRef[]): Promise<Comparison>;
 }
 
 let published: ReturnType<typeof datasetReader> | undefined;
@@ -913,6 +937,7 @@ const READERS: Readers = {
   watch: (request) => createWatch(new URL(HOSTED_WATCH_URL), request),
   unwatch: (id, manageToken) => removeWatch(new URL(HOSTED_WATCH_URL), id, manageToken),
   calls: (caller) => readCalls(new URL(HOSTED_WATCH_URL), caller),
+  compare: (tasks) => compareTasks(resolveConfig({}), tasks),
   dataset: () => (published ??= datasetReader(undefined)).load(),
   symbols: (symbol) => (published ??= datasetReader(undefined)).symbol(symbol),
   cutOf: async (moment) =>
@@ -934,7 +959,7 @@ export async function callTool(
   signal?: AbortSignal,
   proofs?: LeanProofs,
 ): Promise<CallToolResult> {
-  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls } = { ...READERS, ...readers };
+  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls, compare } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
   const refusal = refused.get(name);
   if (refusal !== undefined) return reply({ error: refusal }, true);
@@ -969,6 +994,12 @@ export async function callTool(
       const order = text("order", input.order).toLowerCase();
       if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error("order must be the 0x-prefixed, 64-character hex id that brainchain_post_task returned.");
       return orderReply(await desk.get(order));
+    }
+    if (name === COMPARE_NAME) {
+      refuseUnknownFields(input, COMPARE_TOOL.inputSchema);
+      const { tasks } = input;
+      if (!Array.isArray(tasks) || tasks.length < 2 || tasks.length > MAX_COMPARED) throw new Error(`tasks must be a list of two to ${MAX_COMPARED} tasks.`);
+      return comparisonReply(await compare(await Promise.all(tasks.map((task) => taskRef(desk, task)))));
     }
     if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {

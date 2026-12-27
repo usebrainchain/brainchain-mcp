@@ -149,7 +149,7 @@ export function retryAfter(response: Response): number | undefined {
 export const BODY_LIMIT = 1 << 20;
 
 /** A body as text up to `limit` bytes; one that runs past it is cancelled there and comes back cut. */
-async function capped(response: Response, limit = BODY_LIMIT): Promise<{ text: string; cut: boolean }> {
+export async function capped(response: Response, limit = BODY_LIMIT): Promise<{ text: string; cut: boolean }> {
   const reader = response.body?.getReader();
   if (!reader) return { text: "", cut: false };
   const decoder = new TextDecoder();
