@@ -640,6 +640,156 @@ describe("posting the same task again", () => {
   });
 });
 
+describe("several answers to one brief", () => {
+  interface SetReply {
+    orders: string[];
+    answers: Record<string, unknown>[];
+    next: string;
+  }
+  const only = (count: number, refusal = () => new Response(JSON.stringify({ error: "Too many requests." }), { status: 429 })) => {
+    let left = count;
+    return (payment: { payload: unknown }) => (left-- > 0 ? accepted(payment) : refusal());
+  };
+  const withFunds = (fetchImpl: typeof fetch, funds: { balance: bigint; allowance?: bigint }, overrides: Partial<typeof config> = {}) =>
+    createDesk({ config: { ...config, ...overrides }, signer, approveCommand: "approve-it", fetch: fetchImpl, funds: async () => funds });
+
+  it("signs one payment for each answer and names every order", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted);
+    const d = desk(fetchImpl);
+    const reply = (await d.post(task, undefined, 3)) as SetReply;
+    expect(seen).toHaveLength(3);
+    expect(new Set(reply.orders).size).toBe(3);
+    expect([...reply.orders].sort()).toEqual(seen.map(orderIdOf).sort());
+    expect(reply.answers.map(({ order }) => order)).toEqual(reply.orders);
+    for (const answer of reply.answers) expect(answer).toMatchObject({ price: "1 test USDG", statusUrl: `${endpoint}/${answer.order as string}` });
+    expect(reply.next).toBe("Read each order with brainchain_get_task until done is true. Then pass orders to brainchain_compare_tasks to read the answers side by side.");
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("sends the desk the brief alone, the same for each answer", async () => {
+    const bodies: string[] = [];
+    const { fetchImpl } = fakeDesk(accepted);
+    const recording = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      if (request.headers.has("payment-signature")) bodies.push(await request.clone().text());
+      return fetchImpl(request);
+    }) as typeof fetch;
+    await desk(recording).post(task, undefined, 2);
+    expect(bodies.map((sent) => JSON.parse(sent))).toEqual([task, task]);
+  });
+
+  it("signs nothing when the budget or the daily limit covers only part of the set", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted);
+    const byBudget = desk(fetchImpl, { budget: 2_000_000n });
+    await expect(byBudget.post(task, undefined, 3)).rejects.toThrow(/^The 3 answers to post cost 3 test USDG, more than this server may still spend, so none was posted\. .*BRAINCHAIN_BUDGET_UNITS.*Nothing was charged\.$/);
+    expect(byBudget.spent()).toBe(0n);
+
+    const stateDir = await mkdtemp(join(tmpdir(), "brainchain-mcp-"));
+    const byDay = desk(fetchImpl, { daily: 2_000_000n, stateDir });
+    await expect(byDay.post(task, undefined, 3)).rejects.toThrow(/so none was posted\. .*daily limit of 2,.*Nothing was charged\.$/);
+    expect(byDay.spent()).toBe(0n);
+    expect(seen).toHaveLength(0);
+
+    // Exactly what is left is enough.
+    await byBudget.post(task, undefined, 2);
+    await byDay.post(task, undefined, 2);
+    expect(seen).toHaveLength(4);
+  });
+
+  it("signs nothing when the wallet or its Permit2 allowance covers only part of the set", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted);
+    await expect(withFunds(fetchImpl, { balance: 1_500_000n, allowance: 100_000_000n }).post(task, undefined, 2)).rejects.toThrow(
+      `The 2 answers to post cost 2 test USDG, and the paying wallet holds 1.5 on Robinhood Chain testnet, so none was posted. Nothing was charged. Send at least 0.5 test USDG to ${signer.address}`,
+    );
+    await expect(withFunds(fetchImpl, { balance: 9_000_000n, allowance: 1_000_000n }).post(task, undefined, 2)).rejects.toThrow(/Permit2 may spend 1 of this wallet's test USDG, so none was posted\. Nothing was charged\. .*`approve-it`/);
+    expect(seen).toHaveLength(0);
+    await withFunds(fetchImpl, { balance: 2_000_000n, allowance: 2_000_000n }).post(task, undefined, 2);
+    expect(seen).toHaveLength(2);
+  });
+
+  it("measures the set by the desk's price, not by a higher cap", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted);
+    await desk(fetchImpl, { maxPrice: 5_000_000n, budget: 5_000_000n }).post(task, undefined, 3);
+    expect(seen).toHaveLength(3);
+  });
+
+  it("keeps the cap on each payment", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted, { amount: "2000000" });
+    await expect(desk(fetchImpl).post(task, undefined, 2)).rejects.toThrow(/above this server's limit of 1 test USDG/);
+    expect(seen).toHaveLength(0);
+  });
+
+  it("reports the answers that were refused, and the same call pays only for those", async () => {
+    let paid: (payment: { payload: unknown }) => Response = only(1);
+    const { fetchImpl, seen } = fakeDesk((payment) => paid(payment));
+    const d = desk(fetchImpl, { budget: 3_000_000n });
+    const first = (await d.post(task, undefined, 3)) as SetReply;
+    expect(first.orders).toHaveLength(1);
+    expect(first.answers.filter(({ error }) => error === "Too many requests. Nothing was charged.")).toHaveLength(2);
+    expect(first.next).toBe("2 of the 3 answers were not posted and not charged; each error says why. Once that is fixed, the same call within 15 minutes, while this server keeps running, posts only what is missing. Read each order with brainchain_get_task until done is true.");
+    expect(d.spent()).toBe(1_000_000n);
+
+    paid = accepted;
+    const again = (await d.post(task, undefined, 3)) as SetReply;
+    expect(seen).toHaveLength(5);
+    expect(again.orders).toHaveLength(3);
+    expect(again.orders).toContain(first.orders[0]);
+    expect(again.answers.filter(({ duplicate }) => duplicate)).toEqual([{ ...first.answers.find(({ order }) => order), duplicate: true }]);
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("fails as a single post does when every answer is refused", async () => {
+    const { fetchImpl } = fakeDesk(only(0));
+    const d = desk(fetchImpl);
+    await expect(d.post(task, undefined, 2)).rejects.toThrow(/^Too many requests\. Nothing was charged\.$/);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("keeps an answer that may have been charged, and never pays for it again", async () => {
+    const { fetchImpl, seen } = fakeDesk(only(1, () => new Response("{}", { status: 502 })));
+    const d = desk(fetchImpl);
+    const first = (await d.post(task, undefined, 2)) as SetReply;
+    expect(first.orders).toHaveLength(2);
+    expect(first.answers.filter(({ possiblyCharged }) => possiblyCharged)).toHaveLength(1);
+    expect(first.next).not.toContain("not charged");
+    expect(((await d.post(task, undefined, 2)) as SetReply).orders).toEqual(first.orders);
+    expect(seen).toHaveLength(2);
+    expect(d.spent()).toBe(2_000_000n);
+  });
+
+  it("pays once for each answer when the same set is sent twice at once", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted);
+    const d = desk(fetchImpl);
+    const [first, second] = (await Promise.all([d.post(task, undefined, 2), d.post(task, undefined, 2)])) as SetReply[];
+    expect(second!.orders).toEqual(first!.orders);
+    expect(seen).toHaveLength(2);
+  });
+
+  it("counts a plain post of the brief as the first answer, inside the limits left", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted);
+    const d = desk(fetchImpl, { budget: 2_000_000n });
+    const { order } = (await d.post(task)) as { order: string };
+    await expect(d.post(task, undefined, 3)).rejects.toThrow(/^The 2 answers to post cost 2 test USDG/);
+    const reply = (await d.post(task, undefined, 2)) as SetReply;
+    expect(reply.orders[0]).toBe(order);
+    expect(seen).toHaveLength(2);
+    // With both paid for, a repeat asks nothing of the limits, which are now used up.
+    expect(((await d.post(task, undefined, 2)) as SetReply).orders).toEqual(reply.orders);
+    await expect(d.post(task, undefined, 3)).rejects.toThrow(/^The answer still to post costs 1 test USDG/);
+    expect(seen).toHaveLength(2);
+  });
+
+  it("signs nothing once the call is cancelled", async () => {
+    const { fetchImpl, seen } = fakeDesk(accepted);
+    const call = new AbortController();
+    call.abort();
+    const d = desk(fetchImpl);
+    await expect(d.post(task, call.signal, 2)).rejects.toThrow(/cancelled before any payment was signed/);
+    expect(seen).toHaveLength(0);
+    expect(d.spent()).toBe(0n);
+  });
+});
+
 describe("paying on Base", () => {
   const base = resolveConfig({ BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAY_ON: "base" });
   /** The desk's real challenge: USDG on Robinhood Chain first, then USDC on Base. */

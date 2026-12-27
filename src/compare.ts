@@ -37,7 +37,7 @@ export const COMPARE_TOOL: Tool = {
   name: COMPARE_NAME,
   title: "Compare answers to one brief",
   description:
-    "Put two or three BrainChain tasks that were posted with the same brief side by side, to see where their answers agree. Post the brief as separate tasks first: each is hired, graded and paid on its own, at its full price. " +
+    "Put two or three BrainChain tasks that were posted with the same brief side by side, to see where their answers agree. brainchain_post_task posts them together when `answers` is 2 or 3: each is hired, graded and paid on its own, at its full price. " +
     "Returns each task's status, worker, grade and payment, then the work of each task BrainChain accepted as a text block of its own. " +
     `When the accepted work is JSON, \`compared.fields\` lists the fields that differ, by JSON pointer, with each task's value; list items are matched by position. Other work is only checked for being the same text. ` +
     "Work BrainChain refused or has not graded yet is not shown. Tasks whose title, brief, levels or pass level differ are refused. " +

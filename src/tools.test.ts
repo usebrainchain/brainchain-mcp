@@ -363,8 +363,20 @@ describe("callTool", () => {
     }
     expect(posted).toHaveLength(4);
     const schema = postTaskTool(resolveConfig({}).terms).inputSchema as { properties: Record<string, unknown>; required: string[] };
-    expect(Object.keys(schema.properties)).toEqual(["title", "brief", "levels", "passIndex"]);
+    expect(Object.keys(schema.properties)).toEqual(["title", "brief", "levels", "passIndex", "answers"]);
     expect(schema.required).toEqual(["title", "brief", "levels"]);
+  });
+
+  it("posts as many answers as asked for, one when it is left out, and refuses any other number", async () => {
+    const posted: unknown[][] = [];
+    const recording: Desk = { ...desk, post: async (sent, _signal, answers) => (posted.push([sent, answers]), { order: "0x01" }) };
+    const brief = { title: "t", brief: "b", levels: ["good", "ok"] };
+    for (const input of [brief, { ...brief, answers: 1 }, { ...brief, answers: 3 }]) expect((await callTool(recording, POST_TASK_NAME, input)).isError).toBe(false);
+    expect(posted).toEqual([[brief, 1], [brief, 1], [brief, 3]]);
+    for (const answers of [0, 4, 1.5, "2", null, [2]]) {
+      expect(body(await callTool(recording, POST_TASK_NAME, { ...brief, answers }))).toEqual({ error: "answers must be a whole number from 1 to 3." });
+    }
+    expect(posted).toHaveLength(3);
   });
 
   it("rejects a post without levels", async () => {
@@ -380,7 +392,7 @@ describe("callTool", () => {
     };
     const post = await callTool(counting, POST_TASK_NAME, { title: "t", brief: "b", levels: ["good", "ok"], extra: "field" });
     expect(post.isError).toBe(true);
-    expect(body(post)).toEqual({ error: "Unknown field: extra. This tool takes only title, brief, levels, passIndex." });
+    expect(body(post)).toEqual({ error: "Unknown field: extra. This tool takes only title, brief, levels, passIndex, answers." });
     const get = await callTool(counting, GET_TASK_NAME, { order: `0x${"a".repeat(64)}`, one: 1, two: 2 });
     expect(get.isError).toBe(true);
     expect(body(get)).toEqual({ error: "Unknown fields: one, two. This tool takes only order." });

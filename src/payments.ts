@@ -334,11 +334,53 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /** An agent that retries a post it gave up waiting on gets the first order back instead of paying twice. */
-  function post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal): Promise<unknown> {
+  function post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal, answers = 1): Promise<unknown> {
     const now = Date.now();
     for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
     const key = canonicalStringify("job" in task ? { network: config.network, ...task } : { network: config.network, title: task.title, brief: task.brief, levels: task.levels });
+    if (answers > 1) return postSet(key, task, answers, signal);
     return once(key, now, () => pay("task", task, signal), "task");
+  }
+
+  /**
+   * One brief as several tasks, each with a payment of its own. The first is kept under the brief's own key, so a set
+   * sent again pays only for the answers that were not posted.
+   */
+  async function postSet(brief: string, task: TaskRequest | LeanProofRequest, answers: number, signal?: AbortSignal): Promise<unknown> {
+    const keys = Array.from({ length: answers }, (_, i) => (i === 0 ? brief : `${brief}#${i + 1}`));
+    const unpaid = keys.filter((key) => !recent.has(key)).length;
+    if (unpaid > 0) await affords(unpaid);
+    // Sent together: one after another, three slow posts would outlast a client that gives up after 60 seconds.
+    const now = Date.now();
+    const settled = await Promise.allSettled(keys.map((key) => once(key, now, () => pay("task", task, signal), "task")));
+    const refused = settled.filter((one) => one.status === "rejected");
+    if (refused.length === answers) throw refused[0]!.reason;
+    const replies = settled.map((one) => (one.status === "fulfilled" ? (one.value as Record<string, unknown>) : { error: firstLine(one.reason) }));
+    const orders = replies.flatMap(({ order }) => (typeof order === "string" ? [order] : []));
+    const missing =
+      refused.length > 0
+        ? `${refused.length} of the ${answers} answers ${refused.length === 1 ? "was" : "were"} not posted and not charged; each error says why. Once that is fixed, the same call within ${REPOST_AFTER_MINUTES} minutes, while this server keeps running, posts only what is missing. `
+        : "";
+    const compare = orders.length > 1 ? " Then pass orders to brainchain_compare_tasks to read the answers side by side." : "";
+    return { orders, answers: replies, next: `${missing}Read each order with brainchain_get_task until done is true.${compare}` };
+  }
+
+  /** Refuses a set of `count` tasks before the first is signed when the limits or the wallet cannot cover them all. */
+  async function affords(count: number): Promise<void> {
+    const deadline = AbortSignal.timeout(10_000);
+    const [quoted, funds] = await Promise.all([quotedPrice("task", deadline), options.funds ? until(deadline, options.funds()).catch(() => undefined) : undefined]);
+    // A price over the cap, or one that cannot be read, is for the payment itself to refuse and explain.
+    const each = quoted !== undefined && quoted < config.maxPrice ? quoted : config.maxPrice;
+    const total = each * BigInt(count);
+    const cost = `${count === 1 ? "The answer still to post costs" : `The ${count} answers to post cost`} ${formatUnits(total)} ${config.token}`;
+    const over = await limits.refuses(total);
+    if (over) throw new PaymentRefused(`${cost}, more than this server may still spend, so none was posted. ${await limitReached(config, limits, over)}`);
+    if (funds && funds.balance < total) {
+      throw new PaymentRefused(`${cost}, and the paying wallet holds ${formatUnits(funds.balance)} on ${config.chain}, so none was posted. Nothing was charged. Send at least ${formatUnits(total - funds.balance)} ${config.token} to ${account().address} on ${config.chain}, or ask for fewer answers.`);
+    }
+    if (config.permit2 && funds?.allowance !== undefined && funds.allowance < total) {
+      throw new PaymentRefused(`${cost}, and Permit2 may spend ${formatUnits(funds.allowance)} of this wallet's ${config.token}, so none was posted. Nothing was charged. Ask your operator to run \`${approveCommand}\` with the key this server uses; it needs a little ETH on ${config.chain}.`);
+    }
   }
 
   /** As post, for a grade: an identical request within the window returns the first grade instead of paying again. */

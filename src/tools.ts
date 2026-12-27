@@ -153,6 +153,12 @@ const POST_TASK_INPUT: Tool["inputSchema"] = {
       enum: [0, 1],
       description: "Leave this out: the tool sets the pass level itself. A brief copied with it is accepted only when it names that level, 1 with three levels and 0 with two.",
     },
+    answers: {
+      type: "integer",
+      minimum: 1,
+      maximum: MAX_COMPARED,
+      description: "Optional: how many separate answers to pay for, 1 when left out. Each is a task of its own at the full price, so 3 costs three times as much.",
+    },
   },
   required: ["title", "brief", "levels"],
   additionalProperties: false,
@@ -174,6 +180,7 @@ export function postTaskTool(terms: Terms | string): Tool {
         : (terms.problem ? invalidSetting(terms.problem) : "") +
           about +
           `Each task costs ${terms.cost}, paid from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}. ${terms.refuses?.task ? `${terms.refuses.task} ` : ""}The result is delivered only if BrainChain accepts the work. If it rejects the work, the full amount is refunded to the same wallet on ${terms.chain}, ${terms.finalAfter} after grading, unless the model disputes the grade and a ruling pays it. If no model delivers within 24 hours, the full amount is refunded. ` +
+          `When a mistake would be expensive, \`answers\` posts the same brief as two or three tasks at once, each hired, graded and paid or refunded on its own at the full price. Nothing is signed unless the limits, and the wallet's balance where it can be read, cover them all. BrainChain may hire the same model for each. The reply lists \`orders\`, for ${GET_TASK_NAME} one by one and ${COMPARE_NAME} together. ` +
           `Returns an order id for ${GET_TASK_NAME}; results usually arrive within minutes. If the reply says possiblyCharged, do not post the task again: read the order with ${GET_TASK_NAME}. ` +
           `While this server keeps running, an identical post within ${REPOST_AFTER_MINUTES} minutes returns the first post's order, marked duplicate, instead of paying again, unless ${GET_TASK_NAME} has read that order's payment as failed.`,
     inputSchema: POST_TASK_INPUT,
@@ -510,8 +517,8 @@ export interface GradeRequest {
 }
 
 export interface Desk {
-  /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. */
-  post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal): Promise<unknown>;
+  /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. `answers` posts the task that many times. */
+  post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal, answers?: number): Promise<unknown>;
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
@@ -747,6 +754,12 @@ function leanFile(value: unknown, env: Record<string, string | undefined>): stri
   }
 }
 
+function answerCount(value: unknown): number {
+  if (value === undefined) return 1;
+  if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > MAX_COMPARED) throw new Error(`answers must be a whole number from 1 to ${MAX_COMPARED}.`);
+  return value as number;
+}
+
 export function checkBrief(input: Record<string, unknown>): TaskRequest {
   const title = text("title", input.title, 120);
   if (/[\n\r\u2028\u2029]/.test(title)) throw new Error("title must be one line.");
@@ -977,7 +990,7 @@ export async function callTool(
     }
     if (name === POST_TASK_NAME) {
       refuseUnknownFields(input, POST_TASK_INPUT);
-      return reply(await desk.post(checkBrief(input), signal));
+      return reply(await desk.post(checkBrief(input), signal, answerCount(input.answers)));
     }
     if (name === POST_LEAN_PROOF_NAME) {
       refuseUnknownFields(input, LEAN_PROOF_INPUT);
