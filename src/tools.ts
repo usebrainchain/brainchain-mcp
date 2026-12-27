@@ -314,12 +314,21 @@ export const TRY_CHECKS_TOOL: Tool = {
   name: TRY_CHECKS_NAME,
   title: "Try a brief's checks before paying",
   description:
-    `Run a brief's checks against an answer that does nothing, before ${POST_TASK_NAME} pays for the task. A check that lets that answer through may stop no bad work. ` +
+    `Run a brief's checks against an answer that does nothing, and against answers you know are wrong, before ${POST_TASK_NAME} pays for the task. A check that lets the empty answer through may stop no bad work. ` +
     "Each `python checks` or `javascript checks` block runs in BrainChain's sandbox, together with the earlier blocks the empty answer passed. The reply lists the blocks in order, with `passes` true for each one the empty answer got through, and `next` says what to change. " +
-    "At most four blocks, in one language. Stopping an empty answer does not show that a check catches bad work. Free, no key; nothing is posted and no model is asked. The brief is sent to BrainChain, so never include credentials. `tried` false means the trial did not run; the task can be posted all the same.",
+    "At most four blocks, in one language. Stopping an empty answer does not show that a check catches bad work, so send up to three plausible wrong answers in `wrongAnswers`: all the checks run after each, and `passes` true there means that wrong answer got through. Free, no key; nothing is posted and no model is asked. The brief and the answers are sent to BrainChain, so never include credentials. `tried` false means the trial did not run; the task can be posted all the same.",
   inputSchema: {
     type: "object",
-    properties: { brief: { type: "string", minLength: 1, maxLength: 32000, description: `The brief exactly as you would post it, with its checks blocks. Up to 32,000 UTF-16 units: ${UNITS}.` } },
+    properties: {
+      brief: { type: "string", minLength: 1, maxLength: 32000, description: `The brief exactly as you would post it, with its checks blocks. Up to 32,000 UTF-16 units: ${UNITS}.` },
+      wrongAnswers: {
+        type: "array",
+        minItems: 1,
+        maxItems: 3,
+        items: { type: "string", minLength: 1, maxLength: 20000 },
+        description: "Answers you know are wrong, each as a worker would deliver it: code that runs, in a fenced block in the checks' language, with one mistake the checks should catch. Up to 20,000 UTF-16 units each.",
+      },
+    },
     required: ["brief"],
     additionalProperties: false,
   },
@@ -531,7 +540,7 @@ export interface Desk {
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
-  tryChecks(brief: string, signal?: AbortSignal): Promise<unknown>;
+  tryChecks(brief: string, wrongAnswers?: string[], signal?: AbortSignal): Promise<unknown>;
   examInfo(): Promise<unknown>;
   sit(request: SittingRequest): Promise<unknown>;
   submitExam(sitting: string, item: number, text: string): Promise<unknown>;
@@ -998,8 +1007,11 @@ export async function callTool(
     if (name === TRY_CHECKS_NAME) {
       refuseUnknownFields(input, TRY_CHECKS_TOOL.inputSchema);
       const brief = text("brief", input.brief, 32_000);
-      refuseCredentials([["brief", brief]]);
-      return reply(await desk.tryChecks(brief, signal));
+      const { wrongAnswers } = input;
+      if (wrongAnswers !== undefined && (!Array.isArray(wrongAnswers) || wrongAnswers.length === 0 || wrongAnswers.length > 3)) throw new Error("wrongAnswers must be a list of one to three texts.");
+      const answers = wrongAnswers?.map((answer, i): [string, string] => [`wrongAnswers[${i}]`, text(`wrongAnswers[${i}]`, answer, 20_000)]);
+      refuseCredentials([["brief", brief], ...(answers ?? [])]);
+      return reply(await desk.tryChecks(brief, answers?.map(([, answer]) => answer), signal));
     }
     if (name === EXAM_INFO_NAME) {
       refuseUnknownFields(input, EXAM_INFO_TOOL.inputSchema);

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { resolveConfig } from "./config.js";
 import { HOSTED_TOOLS } from "./hosted.js";
-import { BODY_LIMIT, createDesk, trialGuidance } from "./payments.js";
+import { BODY_LIMIT, createDesk, trialGuidance, wrongGuidance } from "./payments.js";
 import { createServer } from "./server.js";
 import { callTool, POST_TASK_NAME, TRY_CHECKS_NAME } from "./tools.js";
 
@@ -45,6 +45,47 @@ describe("trying a brief's checks", () => {
     expect(await seen[0]!.json()).toEqual({ brief });
     expect([...seen[0]!.headers.keys()]).toEqual(["content-type"]);
     expect(desk.spent()).toBe(0n);
+  });
+
+  it("sends wrong answers with the brief and says first which got through", async () => {
+    const wrongAnswers = ["```python\ndef week_start(t): return ''\n```", "```python\ndef week_start(t): return t\n```"];
+    const outcomes = [{ passes: false, outcome: "failed", exception: "AssertionError" }, PASSED];
+    const { desk, seen } = deskWith(() => Response.json({ ...trial, checks: [STOPPED], wrongAnswers: outcomes }));
+    const result = await callTool(desk, TRY_CHECKS_NAME, { brief, wrongAnswers });
+    expect(result.isError).toBe(false);
+    expect(read(result)).toMatchObject({
+      tried: true,
+      wrongAnswers: outcomes,
+      next: "Wrong answer 2 got through every check. Add a check that fails on what is wrong there before you post the task. Every checks block stops an answer with no work in it.",
+    });
+    expect(await seen[0]!.json()).toEqual({ brief, wrongAnswers });
+  });
+
+  it("never says a wrong answer was stopped when the desk did not say so", async () => {
+    const old = (await deskWith(() => Response.json(trial)).desk.tryChecks(brief, ["x"])) as { tried: boolean; next: string };
+    expect(old.tried).toBe(true);
+    expect(old.next).toMatch(/The desk did not run your wrong answers, so nothing was learned about them\.$/);
+    for (const wrongAnswers of [null, [], [STOPPED, STOPPED], [{ outcome: "failed" }]]) {
+      expect(await deskWith(() => Response.json({ ...trial, wrongAnswers })).desk.tryChecks(brief, ["x"])).toMatchObject({ tried: false, error: "The desk's reply could not be read." });
+    }
+  });
+
+  it("refuses wrong answers it cannot send, a credential in one included", async () => {
+    const { desk, seen } = deskWith(() => Response.json(trial));
+    for (const [wrongAnswers, said] of [
+      ["x", /^wrongAnswers must be a list of one to three texts/],
+      [[], /^wrongAnswers must be a list/],
+      [["a", "b", "c", "d"], /^wrongAnswers must be a list/],
+      [["a", 1], /^wrongAnswers\[1\] must be/],
+      [["a", " "], /^wrongAnswers\[1\] is empty/],
+      [["x".repeat(20_001)], /the limit is 20,000/],
+      [["a", `key ${["AKIA", "IOSFODNN7EXAMPLE"].join("")}`], /^wrongAnswers\[1\] contains an AWS access key id/],
+    ] as const) {
+      const result = await callTool(desk, TRY_CHECKS_NAME, { brief, wrongAnswers });
+      expect(result.isError).toBe(true);
+      expect(read(result).error).toMatch(said);
+    }
+    expect(seen).toHaveLength(0);
   });
 
   it("refuses a credential, an unknown field and an empty or oversized brief before anything is sent", async () => {
@@ -102,7 +143,7 @@ describe("trying a brief's checks", () => {
       expect(Date.now() - started).toBeLessThan(2_000);
     }
     const call = new AbortController();
-    const pending = deskWith(silent).desk.tryChecks(brief, call.signal);
+    const pending = deskWith(silent).desk.tryChecks(brief, undefined, call.signal);
     call.abort();
     expect(await pending).toMatchObject({ tried: false });
   });
@@ -113,9 +154,23 @@ describe("what a trial means", () => {
     expect(trialGuidance([PASSED, PASSED])).toBe("An answer with no work in it passes every check in this brief, so the checks would stop no work that runs. Rewrite them before you post the task.");
     expect(trialGuidance([PASSED, PASSED, STOPPED])).toMatch(/^Checks blocks 1 and 2 let /);
     expect(trialGuidance([PASSED, PASSED, PASSED, STOPPED])).toMatch(/^Checks blocks 1, 2 and 3 let /);
-    expect(trialGuidance([STOPPED])).toBe("Every checks block stops an answer with no work in it. A check can do that and still miss bad work, so also run yours against a wrong answer of your own.");
+    expect(trialGuidance([STOPPED])).toBe("Every checks block stops an answer with no work in it. A check can do that and still miss bad work, so also send answers you know are wrong in wrongAnswers.");
+    expect(trialGuidance([STOPPED], true)).toBe("Every checks block stops an answer with no work in it.");
     expect(trialGuidance([STOPPED, { passes: false, outcome: "failed", exception: "SyntaxError" }])).toBe("Checks block 2 stopped with a SyntaxError, which usually means the checks do not parse and would refuse correct work too.");
     expect(trialGuidance([{ passes: false, outcome: "timed out" }])).toBe("Checks block 1 ran out of time on an answer with no work in it, and may do so on correct work too.");
+  });
+});
+
+describe("what the checks did with wrong answers", () => {
+  const wrong = { passes: false, outcome: "failed", exception: "AssertionError" };
+
+  it("tells an answer that was caught from one that broke before it was tested", () => {
+    expect(wrongGuidance([wrong, wrong], 2)).toBe("The checks let none of your wrong answers through.");
+    expect(wrongGuidance([PASSED, wrong, PASSED], 3)).toMatch(/^Wrong answers 1 and 3 got through every check\./);
+    expect(wrongGuidance([wrong, STOPPED], 2)).toBe(
+      "The checks let none of your wrong answers through. Wrong answer 2 stopped with an error that code raises when it cannot run, so what is wrong there may not have been tested. Make sure it defines what the checks call.",
+    );
+    expect(wrongGuidance([{ passes: false, outcome: "timed out" }], 1)).toMatch(/Wrong answer 1 ran out of time/);
   });
 });
 

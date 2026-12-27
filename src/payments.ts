@@ -1018,15 +1018,15 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     return { ...view, ...gradeGuidance(view) };
   }
 
-  /** Has the desk run a brief's checks against an answer that does nothing. Free, and no post waits for it. */
-  async function tryChecks(brief: string, cancel?: AbortSignal): Promise<unknown> {
+  /** Has the desk run a brief's checks against an answer that does nothing, and any wrong answers. Free, and no post waits for it. */
+  async function tryChecks(brief: string, wrongAnswers?: string[], cancel?: AbortSignal): Promise<unknown> {
     const deadline = AbortSignal.timeout(options.trialTimeoutMs ?? 50_000);
     const signal = cancel ? AbortSignal.any([cancel, deadline]) : deadline;
     const later = (error: string, retryAfterSeconds: number) => ({ tried: false, error, next: "Nothing was learned about the checks. Try again after retryAfterSeconds, or post the task without a trial.", retryAfterSeconds });
     let response: Response;
     let view: Record<string, unknown> | undefined;
     try {
-      response = await fetchImpl(`${config.desk}/checks/trial`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ brief }), signal });
+      response = await fetchImpl(`${config.desk}/checks/trial`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ brief, ...(wrongAnswers ? { wrongAnswers } : {}) }), signal });
       view = await until(signal, jsonObject(response));
     } catch (error) {
       return later(`The desk did not answer the trial (${firstLine(error)}).`, 60);
@@ -1034,8 +1034,13 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (response.status === 404) throw new Error(`The desk at ${config.desk} does not run checks before a task is paid for. The task can still be posted, and its checks run on the delivered work.`);
     if (response.status >= 500 || RETRY_LATER.has(response.status)) return later(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`, retryAfter(response) ?? 60);
     if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`);
-    const next = trialGuidance(view?.checks);
-    return next ? { tried: true, ...view, next } : later("The desk's reply could not be read.", 60);
+    const next = trialGuidance(view?.checks, wrongAnswers !== undefined);
+    if (!next) return later("The desk's reply could not be read.", 60);
+    if (!wrongAnswers) return { tried: true, ...view, next };
+    // A desk from before wrong answers ignores the field: its reply covers the empty answer only.
+    if (view?.wrongAnswers === undefined) return { tried: true, ...view, next: `${next} The desk did not run your wrong answers, so nothing was learned about them.` };
+    const caught = wrongGuidance(view.wrongAnswers, wrongAnswers.length);
+    return caught ? { tried: true, ...view, next: `${caught} ${next}` } : later("The desk's reply could not be read.", 60);
   }
 
   /** A grade paid for this server from elsewhere, such as BrainChain's free checks, read back like one it paid itself. */
@@ -1051,22 +1056,24 @@ export class PaymentRefused extends Error {}
 
 export class NoGrade extends Error {}
 
-interface TrialBlock {
+interface TrialRun {
   passes?: unknown;
   outcome?: unknown;
   exception?: unknown;
 }
 
+const isRuns = (value: unknown): value is TrialRun[] => Array.isArray(value) && value.length > 0 && value.every((run: TrialRun | null) => typeof run?.passes === "boolean");
+/** The numbers, from 1, of the runs a test picks. */
+const which = (runs: TrialRun[], test: (run: TrialRun) => boolean) => runs.flatMap((run, i) => (test(run) ? [i + 1] : []));
+const numbered = (noun: string, numbers: number[]) => `${noun}${numbers.length === 1 ? "" : "s"} ${numbers.join(", ").replace(/, (\d+)$/, " and $1")}`;
+
 /** What a trial's outcomes mean for the brief, by block number from 1; undefined when they are not a trial's. */
-export function trialGuidance(checks: unknown): string | undefined {
-  if (!Array.isArray(checks) || checks.length === 0) return undefined;
-  if (!checks.every((block: TrialBlock | null) => typeof block?.passes === "boolean")) return undefined;
-  const blocks = checks as TrialBlock[];
-  const which = (test: (block: TrialBlock) => boolean) => blocks.flatMap((block, i) => (test(block) ? [i + 1] : []));
-  const named = (numbers: number[]) => `${numbers.length === 1 ? "Checks block" : "Checks blocks"} ${numbers.join(", ").replace(/, (\d+)$/, " and $1")}`;
-  const passed = which((block) => block.passes === true);
-  const broken = which((block) => block.exception === "SyntaxError");
-  const slow = which((block) => block.outcome === "timed out");
+export function trialGuidance(blocks: unknown, sentWrongAnswers = false): string | undefined {
+  if (!isRuns(blocks)) return undefined;
+  const named = (numbers: number[]) => numbered("Checks block", numbers);
+  const passed = which(blocks, (block) => block.passes === true);
+  const broken = which(blocks, (block) => block.exception === "SyntaxError");
+  const slow = which(blocks, (block) => block.outcome === "timed out");
   const said = [
     passed.length === blocks.length
       ? "An answer with no work in it passes every check in this brief, so the checks would stop no work that runs. Rewrite them before you post the task."
@@ -1076,7 +1083,25 @@ export function trialGuidance(checks: unknown): string | undefined {
     broken.length > 0 ? `${named(broken)} stopped with a SyntaxError, which usually means the checks do not parse and would refuse correct work too.` : "",
     slow.length > 0 ? `${named(slow)} ran out of time on an answer with no work in it, and may do so on correct work too.` : "",
   ].filter(Boolean);
-  return said.length > 0 ? said.join(" ") : "Every checks block stops an answer with no work in it. A check can do that and still miss bad work, so also run yours against a wrong answer of your own.";
+  if (said.length > 0) return said.join(" ");
+  return `Every checks block stops an answer with no work in it.${sentWrongAnswers ? "" : " A check can do that and still miss bad work, so also send answers you know are wrong in wrongAnswers."}`;
+}
+
+// What code that cannot run raises. Checks can raise these too, so they only hint that a wrong answer was never tested.
+const BROKEN = new Set(["SyntaxError", "IndentationError", "TabError", "NameError", "ImportError", "ModuleNotFoundError", "ReferenceError"]);
+
+/** What the checks did with each wrong answer, by number from 1; undefined when the outcomes are not one per answer sent. */
+export function wrongGuidance(answers: unknown, sent: number): string | undefined {
+  if (!isRuns(answers) || answers.length !== sent) return undefined;
+  const through = which(answers, (answer) => answer.passes === true);
+  const broken = which(answers, (answer) => typeof answer.exception === "string" && BROKEN.has(answer.exception));
+  const slow = which(answers, (answer) => answer.outcome === "timed out");
+  const said = [
+    through.length > 0 ? `${numbered("Wrong answer", through)} got through every check. Add a check that fails on what is wrong there before you post the task.` : "The checks let none of your wrong answers through.",
+    broken.length > 0 ? `${numbered("Wrong answer", broken)} stopped with an error that code raises when it cannot run, so what is wrong there may not have been tested. Make sure it defines what the checks call.` : "",
+    slow.length > 0 ? `${numbered("Wrong answer", slow)} ran out of time, so what is wrong there may not have been tested.` : "",
+  ];
+  return said.filter(Boolean).join(" ");
 }
 
 /** What this server pays the desk for. A task and a grade are read back at a route of their own; a sitting is asked for again with its payment. */
