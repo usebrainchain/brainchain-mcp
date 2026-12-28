@@ -44,11 +44,11 @@ npm test
 ## Pull requests
 
 - One change per pull request, saying what it does and why.
-- A test for every change in behaviour. Several tests read the README, the tool descriptions and the manifests side by side, so a change to what a tool does or says updates all three.
+- A test for every change in behaviour. Several tests read the README, the tool descriptions and the manifests side by side, so a change to what a tool does or says updates all three. Then run `npm run tools`, which writes the new fingerprints to `tools.json`; a test fails if they are out of date.
 - CI must pass: the tests on Node 22 and 24, the reference seller, the pre-trade check, the delivery gate with Agent Wormhole, and the agent framework samples on Linux and Windows.
 
 ## Releases
 
-A release moves the version in `package.json`, `package-lock.json`, `server.json`, `mcp.json`, `.cursor-plugin/plugin.json` and every pinned install command together, the pins inside install links included. `npm version <new> --no-git-tag-version` does all of it, through `scripts/pin.mjs`; a test fails if one is left behind. Maintainers publish to npm and the MCP Registry, tag the commit and add a GitHub release.
+A release moves the version in `package.json`, `package-lock.json`, `server.json`, `mcp.json`, `tools.json`, `.cursor-plugin/plugin.json` and every pinned install command together, the pins inside install links included. `npm version <new> --no-git-tag-version` does all of it, through `scripts/pin.mjs`; a test fails if one is left behind. Maintainers publish to npm and the MCP Registry, tag the commit and add a GitHub release.
 
 By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

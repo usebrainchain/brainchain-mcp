@@ -57,6 +57,9 @@ Usage:
   brainchain-mcp dataset --out <dir>
                                  Build the dataset brainchain_trace_outcomes reads: every token's dated public steps,
                                  the venues that listed it and the base rates. See brainchain-mcp dataset --help.
+  brainchain-mcp tools [--save | --check] [<file>]
+                                 Print a fingerprint of each tool's description and inputs, save them as the tools you
+                                 approve, or name the ones that changed since. See brainchain-mcp tools --help.
 
 Environment:
   BRAINCHAIN_PAYER_KEY        Private key of the paying wallet, 64 hex characters with or without 0x.
@@ -122,14 +125,19 @@ if (solve && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(solve.SOLVE_USAGE);
   process.exit(0);
 }
+const tools = command === "tools" ? await import("./fingerprints.js") : undefined;
+if (tools && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(tools.TOOLS_USAGE);
+  process.exit(0);
+}
 if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "init", "login", "watch", "dataset", "solve", "claim"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "init", "login", "watch", "dataset", "solve", "claim", "tools"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || again ? 4 : 3];
-if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && extra !== undefined) {
+if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "tools" && extra !== undefined) {
   fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
 }
 
@@ -164,6 +172,12 @@ if (command === undefined) {
   process.exitCode = await claim
     .runClaim(process.argv.slice(3), { env: process.env, version, fetch, log: (line) => console.log(line) })
     .catch((error: unknown) => fail(error instanceof claim.ClaimUsageError ? `${error.message}\n\n${claim.CLAIM_USAGE}` : error instanceof Error ? error.message : String(error)));
+} else if (tools) {
+  try {
+    process.exitCode = tools.runTools(process.argv.slice(3), version);
+  } catch (error) {
+    fail(error instanceof tools.ToolsUsageError ? `${error.message}\n\n${tools.TOOLS_USAGE}` : error instanceof Error ? error.message : String(error));
+  }
 } else if (command === "login") {
   process.exitCode = await runLogin(process.env, version, { again }).catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
 } else if (command === "init") {

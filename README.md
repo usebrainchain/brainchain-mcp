@@ -250,6 +250,22 @@ Use a dedicated wallet that holds only what you plan to spend. The key stays on 
 
 An agent with a shell on the same account can read whatever that account can, including the key, wherever it is kept. The server tells agents to leave it alone, and nothing enforces that. A key taken that way is outside every spending limit. So keep little in the wallet. Prefer `BRAINCHAIN_PAYER_KEY_FILE` to an exported variable, which every shell inherits. Where your client offers a sandbox for the agent's shell, use it; in OpenClaw that is `agents.defaults.sandbox.mode`.
 
+## See when a tool changes
+
+Your client asks you to approve a tool once, and an update can change what that tool says or takes. Save the tools of the version you approve:
+
+```bash
+npx -y brainchain-mcp@0.29.0 tools --save
+```
+
+After an update, run `tools --check` with the new version. It names each tool that changed, was added or was removed since you saved, and exits 0 when none did, 1 when any did and 2 when the saved list could not be read, so a script can stop an update until you have looked. Run `tools --save` again to approve the new version.
+
+The list is kept in `~/.brainchain/approved-tools.json`, or in a file you name after the flag. `tools` alone prints it: one SHA-256 for each tool, over its name, title, description, inputs and hints. Descriptions name your wallet, chain and price, so each fingerprint covers the wording with no wallet and with a sample wallet on each network and payment chain, and your own settings never change it. The release number in a command a description tells you to run is left out.
+
+Every release carries its fingerprints in [`tools.json`](tools.json), in this repository and in the npm package.
+
+A fingerprint shows that a tool's text changed, not whether the change is harmful. It does not cover the code behind the tool, the server's general instructions to the agent, or the errors a wrong setting adds to a description. The check runs from the version it checks, so to rely on nothing in that version, compare the tools your client lists with the ones it listed before.
+
 ## Free token data
 
 The same server tells your agent when something public changes about a Robinhood Chain token: BitGo adding support for it, a market maker's wallet first approving or receiving it, a new Uniswap pool, Trust Wallet or MetaMask adding it to their lists, or an exchange listing it. Changes on the chain arrive within seconds of their block, and most others within minutes. Each comes with what the token is worth and the public steps it took before. Your agent can ask for them, follow them as a stream, or have each one sent to Discord, Slack, Telegram or its own endpoint: see [Watch public changes](#watch-public-changes).

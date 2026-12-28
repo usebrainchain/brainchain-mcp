@@ -23,8 +23,8 @@ export function pin(text, version) {
   return pinLinks(text.replace(PIN, `brainchain-mcp@${version}`), version);
 }
 
-/** server.json names the version twice, for itself and for the npm package; the Cursor plugin once. */
-const MANIFESTS = ["server.json", ".cursor-plugin/plugin.json"];
+/** server.json names the version twice, for itself and for the npm package; the Cursor plugin and the tool fingerprints once. */
+const MANIFESTS = ["server.json", ".cursor-plugin/plugin.json", "tools.json"];
 
 function files(root, dir = root) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {

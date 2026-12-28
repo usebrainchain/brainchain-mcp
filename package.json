@@ -23,7 +23,8 @@
     "brainchain-mcp": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "tools.json"
   ],
   "engines": {
     "node": ">=22"
@@ -32,6 +33,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.json",
     "test": "vitest run --dir src",
     "prepack": "npm run build",
+    "tools": "npm run build && node dist/index.js tools --save tools.json",
     "version": "node scripts/pin.mjs"
   },
   "dependencies": {
