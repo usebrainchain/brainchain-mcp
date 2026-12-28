@@ -6,6 +6,7 @@ import { getAddress, isAddress, type Address } from "viem";
 
 import { MAX_PROOF_BYTES, MAX_RESULT_BYTES, type LeanProofs } from "./attempts.js";
 import type { Bonds } from "./bonds.js";
+import { BUDGET_LABEL, BUDGET_NAME, budgetTool } from "./budgets.js";
 import { BUILDER_NAME, BUILDER_TOOL, BuilderError, readTokenBuilder, type BuilderBoard } from "./builder.js";
 import { CALL_NAME, CALL_TOOL, callArgs, callRecord, callRequest, CALLS_NAME, CALLS_TOOL, type IndexedCall } from "./calls.js";
 import { CHANGES_NAME, CHANGES_TOOL, changesQuery, createWatch, HOSTED_WATCH_URL, readCalls, readChanges, removeWatch, UNWATCH_NAME, UNWATCH_TOOL, unwatchArgs, WATCH_NAME, WATCH_TOOL, watchArgsOf, type ChangesQuery, type WatchRequest } from "./changes.js";
@@ -127,6 +128,8 @@ export function bondTools(
   ];
 }
 
+const BUDGET_INPUT = { type: "string", pattern: BUDGET_LABEL, description: `Optional: the name of a budget set with ${BUDGET_NAME}. The payment is refused when it does not fit in what is left of it.` } as const;
+
 const POST_TASK_INPUT: Tool["inputSchema"] = {
   type: "object",
   properties: {
@@ -159,6 +162,7 @@ const POST_TASK_INPUT: Tool["inputSchema"] = {
       maximum: MAX_COMPARED,
       description: "Optional: how many separate answers to pay for, 1 when left out. Each is a task of its own at the full price, so 3 costs three times as much.",
     },
+    budget: BUDGET_INPUT,
   },
   required: ["title", "brief", "levels"],
   additionalProperties: false,
@@ -181,6 +185,7 @@ export function postTaskTool(terms: Terms | string): Tool {
           about +
           `Each task costs ${terms.cost}, paid from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}. ${terms.refuses?.task ? `${terms.refuses.task} ` : ""}The result is delivered only if BrainChain accepts the work. If it rejects the work, the full amount is refunded to the same wallet on ${terms.chain}, ${terms.finalAfter} after grading, unless the model disputes the grade and a ruling pays it. If no model delivers within 24 hours, the full amount is refunded. ` +
           `When a mistake would be expensive, \`answers\` posts the same brief as two or three tasks at once, each hired, graded and paid or refunded on its own at the full price. Nothing is signed unless the limits, and the wallet's balance where it can be read, cover them all. BrainChain may hire the same model for each. The reply lists \`orders\`, for ${GET_TASK_NAME} one by one and ${COMPARE_NAME} together. ` +
+          `For work split into several tasks, set one limit over all of them with ${BUDGET_NAME} and pass its name as \`budget\`. ` +
           `Returns an order id for ${GET_TASK_NAME}; results usually arrive within minutes. If the reply says possiblyCharged, do not post the task again: read the order with ${GET_TASK_NAME}. ` +
           `While this server keeps running, an identical post within ${REPOST_AFTER_MINUTES} minutes returns the first post's order, marked duplicate, instead of paying again, unless ${GET_TASK_NAME} has read that order's payment as failed.`,
     inputSchema: POST_TASK_INPUT,
@@ -194,6 +199,7 @@ const LEAN_PROOF_INPUT: Tool["inputSchema"] = {
     decl: { type: "string", minLength: 1, maxLength: 300, description: 'The theorem\'s full Lean name in formal-conjectures, such as "RefactorableNumber.zelinsky_refactorable_progression_conjecture".' },
     commit: { type: "string", pattern: "^[0-9a-f]{40}$", description: "Optional: the full formal-conjectures commit that pins the statement. Leave it out while BrainChain's Lean check has built one commit, and it is used." },
     kind: { type: "string", enum: ["proof", "disproof", "either"], description: 'Optional: "proof" (the default), "disproof" or "either".' },
+    budget: BUDGET_INPUT,
   },
   required: ["decl"],
   additionalProperties: false,
@@ -517,8 +523,10 @@ export interface GradeRequest {
 }
 
 export interface Desk {
-  /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. `answers` posts the task that many times. */
-  post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal, answers?: number): Promise<unknown>;
+  /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. `answers` posts the task that many times, and `budget` names the budget it draws on. */
+  post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal, answers?: number, budget?: string): Promise<unknown>;
+  /** One budget brought up to date, after setting its limit when one is given; without a name, every budget as last recorded. */
+  budget(name?: string, limit?: bigint): Promise<unknown>;
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
@@ -754,6 +762,20 @@ function leanFile(value: unknown, env: Record<string, string | undefined>): stri
   }
 }
 
+/** An amount given in the token, in base units. */
+function amountOf(name: string, value: unknown, token: string): bigint {
+  const amount = text(name, value);
+  if (!/^\d{1,9}(\.\d{1,6})?$/.test(amount) || Number(amount) <= 0) throw new Error(`${name} is in ${token}, above zero with at most 6 decimals, such as "5".`);
+  const [whole, fraction = ""] = amount.split(".");
+  return BigInt(whole! + fraction.padEnd(6, "0"));
+}
+
+function budgetName(field: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !new RegExp(BUDGET_LABEL).test(value)) throw new Error(`${field} must be a budget's name: up to 64 letters, digits, dots, dashes and underscores, starting with a letter or digit.`);
+  return value;
+}
+
 function answerCount(value: unknown): number {
   if (value === undefined) return 1;
   if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > MAX_COMPARED) throw new Error(`answers must be a whole number from 1 to ${MAX_COMPARED}.`);
@@ -983,18 +1005,21 @@ export async function callTool(
       const task = text("task", input.task);
       if (!/^[1-9]\d{0,17}$/.test(task)) throw new Error("task must be the task's id on BrainChain, a whole number above zero.");
       if (name === BOND_STATUS_NAME) return reply(await bonds.status(BigInt(task)));
-      const amount = text("amount", input.amount);
-      if (!/^\d{1,9}(\.\d{1,6})?$/.test(amount) || Number(amount) <= 0) throw new Error("amount is in USDG, above zero with at most 6 decimals, such as \"5\".");
-      const [whole, fraction = ""] = amount.split(".");
-      return reply(await bonds.bond(BigInt(task), BigInt(whole! + fraction.padEnd(6, "0")), signal));
+      return reply(await bonds.bond(BigInt(task), amountOf("amount", input.amount, "USDG"), signal));
     }
     if (name === POST_TASK_NAME) {
       refuseUnknownFields(input, POST_TASK_INPUT);
-      return reply(await desk.post(checkBrief(input), signal, answerCount(input.answers)));
+      return reply(await desk.post(checkBrief(input), signal, answerCount(input.answers), budgetName("budget", input.budget)));
     }
     if (name === POST_LEAN_PROOF_NAME) {
       refuseUnknownFields(input, LEAN_PROOF_INPUT);
-      return reply(await desk.post(leanProof(input), signal));
+      return reply(await desk.post(leanProof(input), signal, 1, budgetName("budget", input.budget)));
+    }
+    if (name === BUDGET_NAME) {
+      refuseUnknownFields(input, budgetTool().inputSchema);
+      const named = budgetName("name", input.name);
+      if (named === undefined && input.limit !== undefined) throw new Error("name is required with a limit.");
+      return reply(await desk.budget(named, input.limit === undefined ? undefined : amountOf("limit", input.limit, "USDC or USDG")));
     }
     if (name === SUBMIT_LEAN_PROOF_NAME) {
       if (!proofs) return reply({ error: "This server has no Lean proof tool." }, true);

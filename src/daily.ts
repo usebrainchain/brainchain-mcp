@@ -44,7 +44,7 @@ export function utcDay(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
 }
 
-function stateDirMessage(dir: string, error: unknown): string {
+function stateDirMessage(dir: string, error: unknown, what = "daily limit's record"): string {
   const { code } = error as NodeJS.ErrnoException;
   const which =
     code === "EEXIST" || code === "ENOTDIR"
@@ -54,7 +54,7 @@ function stateDirMessage(dir: string, error: unknown): string {
         : code === "EROFS"
           ? "is on a read-only disk"
           : `cannot be used (${code ?? String(error)})`;
-  return `BRAINCHAIN_STATE_DIR is ${dir}, which ${which}, so the daily limit's record cannot be kept there. Set it to a folder this account can write, then restart the server.`;
+  return `BRAINCHAIN_STATE_DIR is ${dir}, which ${which}, so the ${what} cannot be kept there. Set it to a folder this account can write, then restart the server.`;
 }
 
 /** Why the daily limit's record cannot be kept in `dir`, creating the folder if it is missing; undefined when it can. */
@@ -146,31 +146,40 @@ async function clearAbandoned(lockPath: string): Promise<boolean> {
   }
 }
 
-export function dailyLedger(path: string, limit: bigint, now: () => number = Date.now): DailyLedger {
+/** Runs `work` while no other call or server that takes the same lock can touch the file at `path`. */
+export async function locked<T>(path: string, what: string, work: () => Promise<T>): Promise<T> {
   const lockPath = `${path}.lock`;
-
-  async function locked<T>(work: () => Promise<T>): Promise<T> {
-    await mkdir(dirname(path), { recursive: true }).catch((error: unknown) => {
-      throw new Error(stateDirMessage(dirname(path), error));
-    });
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      try {
-        await claim(lockPath);
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new Error(stateDirMessage(dirname(path), error));
-      }
-      if (await clearAbandoned(lockPath)) continue;
-      if (Date.now() > deadline) throw new Error(`The daily spending record at ${path} is locked by another process; try again`);
-      await new Promise((r) => setTimeout(r, 50));
-    }
+  await mkdir(dirname(path), { recursive: true }).catch((error: unknown) => {
+    throw new Error(stateDirMessage(dirname(path), error, what));
+  });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
     try {
-      return await work();
-    } finally {
-      await free(lockPath);
+      await claim(lockPath);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw new Error(stateDirMessage(dirname(path), error, what));
     }
+    if (await clearAbandoned(lockPath)) continue;
+    if (Date.now() > deadline) throw new Error(`The ${what} at ${path} is locked by another process; try again`);
+    await new Promise((r) => setTimeout(r, 50));
   }
+  try {
+    return await work();
+  } finally {
+    await free(lockPath);
+  }
+}
+
+/** Writes the whole file or nothing; the caller holds its lock. */
+export async function replaceFile(path: string, text: string): Promise<void> {
+  const temporary = `${path}.${process.pid}.tmp`;
+  await writeFile(temporary, text, { mode: 0o600 });
+  await rename(temporary, path);
+}
+
+export function dailyLedger(path: string, limit: bigint, now: () => number = Date.now): DailyLedger {
+  const inFile = <T>(work: () => Promise<T>) => locked(path, "daily limit's record", work);
 
   async function read(): Promise<bigint> {
     let raw: string;
@@ -194,26 +203,22 @@ export function dailyLedger(path: string, limit: bigint, now: () => number = Dat
     return record.day === utcDay(now()) ? BigInt(record.units) : 0n;
   }
 
-  async function write(units: bigint): Promise<void> {
-    const temporary = `${path}.${process.pid}.tmp`;
-    await writeFile(temporary, JSON.stringify({ day: utcDay(now()), units: units.toString() }), { mode: 0o600 });
-    await rename(temporary, path);
-  }
+  const write = (units: bigint) => replaceFile(path, JSON.stringify({ day: utcDay(now()), units: units.toString() }));
 
   return {
     reserve: (amount) =>
-      locked(async () => {
+      inFile(async () => {
         const spent = await read();
         if (spent + amount > limit) return undefined;
         await write(spent + amount);
         return { day: utcDay(now()), amount };
       }),
     release: (reservation) =>
-      locked(async () => {
+      inFile(async () => {
         if (reservation.day !== utcDay(now())) return;
         const spent = await read();
         await write(spent > reservation.amount ? spent - reservation.amount : 0n);
       }),
-    spentToday: () => locked(read),
+    spentToday: () => inFile(read),
   };
 }

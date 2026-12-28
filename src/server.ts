@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ErrorCode, ListResourcesRequestSchema, ListToolsRequestSchema, McpError, ReadResourceRequestSchema, SubscribeRequestSchema, UnsubscribeRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { createPublicClient, defineChain, formatEther, http, maxUint256, WaitForTransactionReceiptTimeoutError, type PrivateKeyAccount } from "viem";
+import { createPublicClient, defineChain, formatEther, http, isAddressEqual, maxUint256, parseAbi, parseEventLogs, WaitForTransactionReceiptTimeoutError, type PrivateKeyAccount } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { createLeanProofs, type LeanProofs } from "./attempts.js";
@@ -19,6 +19,7 @@ import { stateDirProblem } from "./daily.js";
 import { datasetReader, type DatasetReader } from "./dataset/published.js";
 import { FREE, freeGrader, freeSetting, freeUrl, readLogin, signedInElsewhere, walletSaved, type Login } from "./free.js";
 import { useGitHubToken } from "./github.js";
+import { BUDGET_NAME, budgetTool } from "./budgets.js";
 import { createLimits } from "./limits.js";
 import { configuredMakers, MAKERS_NAME, makersTool, MARKET_MAKERS, readMakerHoldings, type MakerWallet } from "./makers.js";
 import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap } from "./marketcap.js";
@@ -73,6 +74,7 @@ export const INSTRUCTIONS =
   `A rejected task stays not done until its refund is sent, which can take hours: say so as soon as next does, then read the order once more after retryAfterSeconds. ` +
   `Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when state reads refund-failed and next says who to write to; pass that on. ` +
   `When a mistake would be expensive, set answers to 2 or 3 on ${POST_TASK_NAME}: it posts the brief as that many tasks, each at its full price. Read each order, then put the answers side by side with ${COMPARE_NAME}. ` +
+  `When a piece of work takes several tasks, set one limit over all of them with ${BUDGET_NAME} and pass its name as budget on each post. ` +
   `To have BrainChain judge work delivered somewhere else, send the brief and the result to ${GRADE_NAME}, and read the verdict with ${GET_GRADE_NAME} until done is true if it is not done at once. ` +
   `${BOND_TASK_NAME} locks USDG behind a BrainChain task this wallet will deliver as a worker, and ${BOND_STATUS_NAME} follows it; neither posts a task. ` +
   `If a bond returns possiblyBonded, do not bond the task again: read its status instead. ` +
@@ -186,6 +188,17 @@ export async function walletFunds(config: Config, address: `0x${string}`): Promi
   return { balance, ...(allowance === undefined ? {} : { allowance }), eth };
 }
 
+const TRANSFER = parseAbi(["event Transfer(address indexed from, address indexed to, uint256 value)"]);
+
+/** All that one transaction moved to the wallet from anyone else in the payment token; 0 when it reverted. */
+export async function receivedIn(config: Config, address: `0x${string}`, tx: `0x${string}`): Promise<bigint> {
+  const { status, logs } = await chainClients(config).reader.getTransactionReceipt({ hash: tx });
+  if (status !== "success") return 0n;
+  return parseEventLogs({ abi: TRANSFER, logs })
+    .filter((log) => isAddressEqual(log.address, config.asset) && isAddressEqual(log.args.to, address) && !isAddressEqual(log.args.from, address))
+    .reduce((total, log) => total + log.args.value, 0n);
+}
+
 /** What a post needs the wallet to hold and Permit2 to spend: the desk's price, or under a raised ceiling the ceiling, since the price may have risen with it. */
 const postNeeds = (config: Config) => (config.maxPrice > PRICE.task ? config.maxPrice : PRICE.task);
 
@@ -293,7 +306,7 @@ function unreadable(problem: string): Wiring {
     throw new Error(problem);
   };
   return {
-    desk: { post: refuse, get: refuse, grade: refuse, getGrade: refuse, examInfo: refuse, sit: refuse, submitExam: refuse, examStatus: refuse, licences: refuse, agentRecord: refuse },
+    desk: { post: refuse, budget: refuse, get: refuse, grade: refuse, getGrade: refuse, examInfo: refuse, sit: refuse, submitExam: refuse, examStatus: refuse, licences: refuse, agentRecord: refuse },
     terms: problem,
     bonds: { bond: refuse, status: refuse },
     bondTools: bondTools({}, undefined, { invalid: { bond: problem, status: problem } }),
@@ -304,7 +317,7 @@ function unreadable(problem: string): Wiring {
     examTools: examTools(problem, problem),
     compare: refuse,
     refused: new Map(
-      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, COMPARE_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
+      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, BUDGET_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, COMPARE_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
     ),
   };
 }
@@ -351,6 +364,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     fetch: fetchImpl,
     limits,
     funds: async () => walletFunds(config, payer().address),
+    refunded: (tx) => receivedIn(config, payer().address, tx),
   });
   // What the descriptions promise for a setting that cannot be used: a tool the setting stops answers with it
   // and touches nothing else. A setting only payments read stops the tools that pay, and so does a refused
@@ -358,7 +372,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
   // sending a Lean proof need the key and no record, and so does reading an order, which only the wallet that paid
   // may do: only a key problem stops those.
   const refused = new Map<string, string>();
-  if (problem) for (const name of [POST_TASK_NAME, POST_LEAN_PROOF_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
+  if (problem) for (const name of [POST_TASK_NAME, POST_LEAN_PROOF_NAME, BUDGET_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
   if (keyProblem) for (const name of [GET_TASK_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
   // With no wallet at all, and BrainChain's own desk, a GitHub sign-in grades through the free checks. A server with a wallet always pays from it.
   let free: Wiring["free"];
@@ -519,6 +533,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     postLeanProofTool(terms),
     proofTool,
     getTaskToolDef,
+    budgetTool(problem ? invalidSetting(problem) : ""),
     COMPARE_TOOL,
     gradeToolDef,
     GET_GRADE_TOOL,
