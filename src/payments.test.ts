@@ -819,7 +819,7 @@ describe("paying on Base", () => {
       /already signed payments for 1 of its daily limit of 1\.5, counting USDG and USDC together\./,
     );
     expect(onBase.seen).toHaveLength(0);
-    expect(await readdir(stateDir)).toEqual([`spend-testnet-${signer.address.toLowerCase()}.json`]);
+    expect((await readdir(stateDir)).filter((name) => name.startsWith("spend-"))).toEqual([`spend-testnet-${signer.address.toLowerCase()}.json`]);
   });
 
   it("picks the Base accept and signs a transfer authorization, not a Permit2 transfer", async () => {

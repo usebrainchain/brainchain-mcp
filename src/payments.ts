@@ -1,3 +1,5 @@
+import { join } from "node:path";
+
 import type { ClientEvmSigner } from "@x402/evm";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { wrapFetchWithPayment, x402Client, type PaymentRequirements } from "@x402/fetch";
@@ -6,7 +8,9 @@ import { keccak256, parseAbi, RpcRequestError, toBytes } from "viem";
 import { BUDGET_NAME, leftIn, totals, type Entry, type Outcome } from "./budgets.js";
 import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINUTES, type Config } from "./config.js";
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
+import { stateDirProblem } from "./daily.js";
 import { createLimits, type Hold, type Limits, type Refusal } from "./limits.js";
+import { heldBy, NOTE, orderFile, type OpenTask, type OpenTasks, type Order, type Orders } from "./orders.js";
 import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
 
 const BUDGET_REASON = "budget";
@@ -193,6 +197,14 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   const paid = new Map<string, { at: number; forget: () => void }>();
   /** What each of those orders still holds against the budget and the daily limit. */
   const held = new Map<string, Hold>();
+  /** Orders whose record could not be written, kept for as long as this process runs. */
+  const unrecorded = new Map<string, Order>();
+  let record: Orders | undefined;
+  const orders = () => {
+    const problem = stateDirProblem(config.stateDir, "record of posted tasks");
+    if (problem) throw new Error(problem);
+    return (record ??= orderFile(join(config.stateDir, `orders-${config.name}-${account().address.toLowerCase()}.json`)));
+  };
   // A task's order and a grade are read at different routes, so each map entry belongs to one kind.
   const keyed = (kind: Posted, id: string) => `${kind}:${id.toLowerCase()}`;
 
@@ -417,25 +429,36 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const waiting = (await limits.budgets().get(name)).entries.filter((entry) => entry.state === "held");
     const why = new Map<string, string>();
     const signal = AbortSignal.timeout(waitMs);
-    const next = async (): Promise<void> => {
-      for (let entry = waiting.shift(); entry; entry = waiting.shift()) {
-        const found = await outcomeOf(entry, signal).catch((error: unknown) => `It could not be read (${firstLine(error)}).`);
-        if (typeof found === "string") {
-          why.set(entry.id, found);
-          continue;
-        }
-        // An order this process paid for is also given back to its run and day.
-        if (found.state === "uncharged" && entry.order) await release("task", entry.order).catch(() => undefined);
-        const settled = await limits.budgets().settle({ budget: name, id: entry.id }, found);
-        if (!settled && found.state === "returned") why.set(entry.id, `The desk says ${found.refundTx} refunded it, and that transaction did not return the full amount to this wallet for this order.`);
-      }
-    };
-    await Promise.all(Array.from({ length: 6 }, next));
+    await sixAtOnce(waiting, async (entry) => {
+      const { found } = await look(entry, signal);
+      if (typeof found === "string") return void why.set(entry.id, found);
+      const settled = await limits.budgets().settle({ budget: name, id: entry.id }, found);
+      if (!settled && found.state === "returned") why.set(entry.id, shortRefund(found.refundTx));
+    });
     return why;
   }
 
-  /** What a held payment came to, or why it stays held. Only the desk that took it can say, and only the chain that a refund arrived. */
-  async function outcomeOf(entry: Entry, signal: AbortSignal): Promise<Outcome | string> {
+  const shortRefund = (tx: string) => `The desk says ${tx} refunded it, and that transaction did not return the full amount to this wallet for this order.`;
+
+  async function sixAtOnce<T>(items: readonly T[], work: (item: T) => Promise<void>): Promise<void> {
+    const waiting = [...items];
+    const next = async (): Promise<void> => {
+      for (let item = waiting.shift(); item !== undefined; item = waiting.shift()) await work(item);
+    };
+    await Promise.all(Array.from({ length: 6 }, next));
+  }
+
+  /** What a held payment came to, or why it stays held, with the desk's view of its order when there is one. */
+  async function look(entry: Entry, signal: AbortSignal): Promise<{ found: Outcome | string; view?: Record<string, unknown> }> {
+    let view: Record<string, unknown> | undefined;
+    const found = await outcomeOf(entry, signal, (read) => (view = read)).catch((error: unknown) => `It could not be read (${firstLine(error)}).`);
+    // An order this process paid for is also given back to its run and day.
+    if (typeof found !== "string" && found.state === "uncharged" && entry.order) await release("task", entry.order).catch(() => undefined);
+    return { found, ...(view ? { view } : {}) };
+  }
+
+  /** Only the desk that took a payment can say what it came to, and only the chain that a refund arrived. */
+  async function outcomeOf(entry: Entry, signal: AbortSignal, seen: (view: Record<string, unknown>) => void): Promise<Outcome | string> {
     // The order is recorded before the payment is sent, and a payment lapses unused well within this time.
     const lapsed = Date.now() - entry.at >= REPOST_AFTER_MINUTES * 60_000;
     if (!entry.order) return lapsed ? { state: "uncharged" } : "It is being signed.";
@@ -446,6 +469,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // Deleted 30 days after it settled: whether it was refunded can no longer be read, so it is not given back.
     if (response.status === 410) return { state: "spent" };
     if (!response.ok || !view) return `The desk answered ${response.status}.`;
+    seen(view);
     if (view.state === "failed") return { state: "uncharged" };
     if (view.state === "paid-out") return { state: "spent" };
     if (view.state === "refund-failed") return "The desk could not send the refund. Write to hello@usebrainchain.com with this order id.";
@@ -473,6 +497,74 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const why = await settleBudget(name);
     const now = await budgets.get(name);
     return { ...totals(now), tasks: now.entries.map((entry) => stand(entry, why.get(entry.id))) };
+  }
+
+  /** Written before the payment is sent. A folder that cannot be written does not stop the payment: the order is then known only to this process. */
+  async function remember(order: Order): Promise<void> {
+    unrecorded.set(order.order, order);
+    await recordRest().catch(() => undefined);
+  }
+
+  async function recordRest(): Promise<void> {
+    for (const order of [...unrecorded.values()]) {
+      await orders().add(order);
+      unrecorded.delete(order.order);
+    }
+  }
+
+  async function settleOrder(order: string, outcome: Outcome): Promise<boolean> {
+    const known = unrecorded.get(order);
+    if (!known) return orders().settle(order, outcome);
+    if (outcome.state === "returned" && outcome.received < known.amount) return false;
+    return unrecorded.delete(order);
+  }
+
+  /** Every task on record that has not settled, each as the desk reads it now. */
+  async function openTasks(): Promise<OpenTasks> {
+    const wallet = account().address;
+    let problem: string | undefined;
+    const failed = (error: unknown) => void (problem ??= firstLine(error));
+    let saved: Order[] = [];
+    try {
+      await recordRest();
+      saved = await orders().open();
+    } catch (error) {
+      failed(error);
+    }
+    const listed = [...saved, ...unrecorded.values()].sort((a, b) => a.at - b.at);
+    const signal = AbortSignal.timeout(15_000);
+    const rows = new Map<string, OpenTask>();
+    await sixAtOnce(listed, async (entry) => {
+      const { found, view } = await look(entry, signal);
+      if (typeof found === "string") return void rows.set(entry.order, openTask(entry, found, view));
+      const settled = await settleOrder(entry.order, found).catch((error: unknown) => (failed(error), true));
+      if (!settled && found.state === "returned") rows.set(entry.order, openTask(entry, shortRefund(found.refundTx), view));
+    });
+    const still = listed.filter(({ order }) => rows.has(order));
+    return { wallet, open: still.length, held: heldBy(still), tasks: still.map(({ order }) => rows.get(order)!), ...(problem ? { problem } : {}), note: NOTE };
+  }
+
+  function openTask(entry: Order, why: string, view: Record<string, unknown> = {}): OpenTask {
+    const task = fields(view.task);
+    const { step, by } = fields(task.due);
+    const statusUrl = `${entry.desk}/x402/tasks/${entry.order}`;
+    const { action, how } = payerCan(view, statusUrl);
+    // A refund the chain has not shown yet is explained by what was looked for, and the rest by where the order stands.
+    const next = typeof view.state === "string" && view.state !== "refunded" ? guidance(view, config).next : why;
+    return {
+      order: entry.order,
+      title: entry.title,
+      amount: formatUnits(entry.amount),
+      token: entry.token,
+      chain: paidOn(entry.network).chain,
+      postedAt: new Date(entry.at).toISOString(),
+      state: typeof view.state === "string" ? view.state : "unread",
+      ...(typeof task.status === "string" ? { status: task.status } : {}),
+      ...(typeof step === "string" && typeof by === "string" ? { deadline: { step, by } } : {}),
+      action,
+      next: how ? `${next} ${how}` : next,
+      statusUrl,
+    };
   }
 
   /** As post, for a grade: an identical request within the window returns the first grade instead of paying again. */
@@ -516,7 +608,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * authorization is taken over one through Permit2, which needs an approval first. Once `cancel` aborts, nothing
    * more is signed.
    */
-  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false, cancel?: AbortSignal, budget?: string): typeof fetch {
+  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false, cancel?: AbortSignal, budget?: string, signed?: (order: string, amount: bigint) => Promise<void>): typeof fetch {
     const client = x402Client.fromConfig({
       schemes: [{ network: config.network, client: new ExactEvmScheme(account()) }],
       ...(authorize ? { paymentRequirementsSelector: (_version: number, offers: PaymentRequirements[]) => byAuthorization(offers)! } : {}),
@@ -548,6 +640,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     client.onAfterPaymentCreation(async ({ paymentPayload }) => {
       // On disk before it is sent, so a payment that outlives this process can still be looked up. A throw here stops the payment.
       if (payment.hold?.share) await limits.budgets().signed(payment.hold.share, orderIdOf(paymentPayload));
+      await signed?.(orderIdOf(paymentPayload), payment.hold?.amount ?? 0n);
       payment.signed = paymentPayload;
     });
     client.onPaymentCreationFailure(async () => {
@@ -587,6 +680,9 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       return kind === "task" ? { order: id, price: price(), statusUrl: `${endpoint}/${id}`, ...(budget === undefined ? {} : { budget }) } : { grade: id, price: price(), statusUrl: `${gradesEndpoint}/${id}` };
     };
 
+    const title = "job" in body ? `Lean proof of ${body.decl}` : (body.title ?? "");
+    const note = (order: string, amount: bigint) => remember({ id: order, order, title, amount, token: config.token, at: Date.now(), network: config.network, desk: config.desk, state: "held" });
+
     const limit = timeLimit();
     // A cancel before signing ends the wait for the desk's terms too.
     const stop = () => {
@@ -595,7 +691,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     cancel?.addEventListener("abort", stop, { once: true });
     let response: Response;
     try {
-      response = await payingFetch(payment, config.maxPrice, limit.signal, false, cancel, budget)(url, {
+      response = await payingFetch(payment, config.maxPrice, limit.signal, false, cancel, budget, kind === "task" ? note : undefined)(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -642,6 +738,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     }
 
     await unreserve(payment);
+    if (signed && kind === "task") await settleOrder(orderIdOf(signed), { state: "uncharged" }).catch(() => undefined);
     if (response.status === 402 || response.status === 412) throw new PaymentRefused(await explainRefusal(kind, refusalCode(response.status, reply), PRICE[kind], payment.permit2));
     throw new Error(typeof reply.error === "string" && reply.error.trim() ? `${sentence(reply.error)} Nothing was charged.` : `The desk answered ${response.status}. Nothing was charged.`);
   }
@@ -1157,7 +1254,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     paid.set(keyed("grade", id), { at: Date.now(), forget: () => {} });
   }
 
-  return { post, budget, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
+  return { post, budget, openTasks, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
 }
 
 /** A payment the wallet's own limits or the desk turned down, so nothing was charged and sending it again changes nothing yet. */
@@ -1297,6 +1394,17 @@ export function gradeGuidance(view: Record<string, unknown>): Guidance {
   if (view.state === "failed") return { done: true, next: "The payment did not go through, so nothing was charged and the work was not graded. Send it again with brainchain_grade." };
   if (view.state === "unconfirmed") return { done: false, next: "The desk is confirming the payment on chain. Read the grade with brainchain_get_grade after retryAfterSeconds; do not send it again.", retryAfterSeconds: 30 };
   return { done: false, next: "BrainChain is still grading the work. Read the grade with brainchain_get_grade after retryAfterSeconds; reading it is free.", retryAfterSeconds: 20 };
+}
+
+/** What the wallet that paid can still do about an order. The desk disputes an accepted grade for it, and appeals a ruling, once each. */
+function payerCan(view: Record<string, unknown>, url: string, now = Date.now()): { action: OpenTask["action"]; how?: string } {
+  if (view.state === "refund-failed") return { action: "write" };
+  const task = fields(view.task);
+  const { by } = fields(task.due);
+  if (view.state !== "posted" || typeof by !== "string" || !(Date.parse(by) > now)) return { action: "none" };
+  if (task.status === "graded" && task.accepted === true) return { action: "dispute", how: `Until ${by} the paying wallet can dispute the grade once, with a signed request to ${url}/dispute.` };
+  if (task.status === "ruled") return { action: "appeal", how: `If the ruling pays the model, the paying wallet can appeal it once until ${by}, for a bond, with a signed request to ${url}/appeal.` };
+  return { action: "none" };
 }
 
 export interface Guidance {

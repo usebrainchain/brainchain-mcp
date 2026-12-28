@@ -9,6 +9,7 @@ import { stateDirProblem } from "./daily.js";
 import { FREE, FREE_URL, LOGIN_FILE } from "./free.js";
 import { initWallet, runInit } from "./init.js";
 import { runLogin } from "./login.js";
+import { openReport, type OpenTasks } from "./orders.js";
 import { erc20 } from "./payments.js";
 import { approvalFailure, approvalUnconfirmed, approveCommand, chainClients, createServer, deskFor, pastedKey, payerAccount, PERMIT2, terminalHint, walletExitCode, walletFunds, walletReport } from "./server.js";
 
@@ -44,6 +45,9 @@ Usage:
                                  what it holds and, for USDG, what Permit2 may spend. Exits 0 when the
                                  wallet can pay for a task, 1 when it cannot or a setting is wrong, and 2
                                  when its balance could not be read.
+  brainchain-mcp open            List every task the wallet has paid for from this machine that has not settled, with the
+                                 amount held, the deadline and what can still be done about it. Pays nothing. Exits 0
+                                 when every task was read, and 2 when one could not be or the record is incomplete.
   brainchain-mcp watch           Watch public sources for changes about Robinhood Chain tokens, keep them in a log
                                  and serve them to brainchain_changes. See brainchain-mcp watch --help.
   brainchain-mcp solve [<problem> <file>]
@@ -63,7 +67,7 @@ Environment:
                               Needed to post tasks, grade work, bond, sit the exam and approve; reading orders works without it.
   BRAINCHAIN_PAYER_KEY_FILE   A file holding that key instead. Absolute or starting with ~/. On macOS and Linux it must be
                               readable only by your account (chmod 600); Windows is not checked, so keep it in your own user folder.
-                              With neither set, wallet, approve and solve pay from the wallet init made.
+                              With neither set, wallet, open, approve and solve use the wallet init made.
   BRAINCHAIN_NETWORK          mainnet (default) or testnet.
   BRAINCHAIN_PAY_ON           base (default) pays in USDC on Base (Base Sepolia on testnet);
                               robinhood pays in USDG on Robinhood Chain.
@@ -73,7 +77,8 @@ Environment:
   BRAINCHAIN_DAILY_UNITS      Maximum the wallet pays per UTC day, on either chain, kept across restarts (default: no daily limit).
   BRAINCHAIN_MAX_BOND_UNITS   Maximum locked in one delivery bond on Shipped (default 10000000 = 10 USDG); bonds also draw on
                               the budget and the daily limit.
-  BRAINCHAIN_STATE_DIR        Where the daily limit's record and the budgets are kept (default ~/.brainchain). Absolute or starting with ~/.
+  BRAINCHAIN_STATE_DIR        Where the daily limit's record, the budgets and the record of posted tasks are kept (default
+                              ~/.brainchain). Absolute or starting with ~/.
   BRAINCHAIN_MAKER_WALLETS    More wallets for brainchain_market_maker_holdings and brainchain_token_timeline to follow, as
                               Name=0xAddress separated by commas (at most 20). Nobody checks whose wallets they are; their
                               entries say source configured.
@@ -97,7 +102,7 @@ const pasted = pastedKey(process.argv.slice(2));
 if (pasted) fail(pasted);
 const command = process.argv[2];
 const HELP = ["--help", "-h", "help"];
-if ((command !== undefined && HELP.includes(command)) || (["approve", "wallet", "init", "login"].includes(command ?? "") && HELP.includes(process.argv[3] ?? ""))) {
+if ((command !== undefined && HELP.includes(command)) || (["approve", "wallet", "open", "init", "login"].includes(command ?? "") && HELP.includes(process.argv[3] ?? ""))) {
   console.log(USAGE);
   process.exit(0);
 }
@@ -126,7 +131,7 @@ if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "init", "login", "watch", "dataset", "solve", "claim"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || again ? 4 : 3];
 if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && extra !== undefined) {
@@ -175,6 +180,11 @@ if (command === undefined) {
   const funds = await walletFunds(config, account.address).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
   console.log(walletReport(config, account.address, funds, approveCommand(config, version, process.env)));
   process.exitCode = walletExitCode(config, funds);
+} else if (command === "open") {
+  settings();
+  const list = (await deskFor(initWallet(process.env), version).desk.openTasks().catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)))) as OpenTasks;
+  console.log(openReport(list));
+  process.exitCode = list.problem || list.tasks.some(({ state }) => state === "unread") ? 2 : 0;
 } else {
   await approve(process.argv[3] ?? "100");
 }

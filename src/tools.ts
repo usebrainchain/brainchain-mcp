@@ -20,6 +20,7 @@ import { MAX_WORK_BYTES, RECORD_PAGE, REFUNDS } from "./exams.js";
 import { blockOf, ChainError, inTurn, tokenFacts, type Moment } from "./history.js";
 import { MAKERS_NAME, MAKERS_TOOL, readMakerHoldings, type MakerBoard } from "./makers.js";
 import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap, type MarketCapBoard } from "./marketcap.js";
+import { OPEN_NAME, openTasksTool } from "./orders.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL, traceOutcomes, traceQuery } from "./outcomes.js";
 import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
@@ -527,6 +528,8 @@ export interface Desk {
   post(task: TaskRequest | LeanProofRequest, signal?: AbortSignal, answers?: number, budget?: string): Promise<unknown>;
   /** One budget brought up to date, after setting its limit when one is given; without a name, every budget as last recorded. */
   budget(name?: string, limit?: bigint): Promise<unknown>;
+  /** Every task on this machine's record that has not settled, as the desk reads it now. */
+  openTasks(): Promise<unknown>;
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
@@ -1020,6 +1023,10 @@ export async function callTool(
       const named = budgetName("name", input.name);
       if (named === undefined && input.limit !== undefined) throw new Error("name is required with a limit.");
       return reply(await desk.budget(named, input.limit === undefined ? undefined : amountOf("limit", input.limit, "USDC or USDG")));
+    }
+    if (name === OPEN_NAME) {
+      refuseUnknownFields(input, openTasksTool().inputSchema);
+      return reply(await desk.openTasks());
     }
     if (name === SUBMIT_LEAN_PROOF_NAME) {
       if (!proofs) return reply({ error: "This server has no Lean proof tool." }, true);

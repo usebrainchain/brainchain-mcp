@@ -40,6 +40,18 @@ export interface Budget {
 /** What a held payment came to: `uncharged` leaves no trace, and `received` is all that `refundTx` moved to the wallet. */
 export type Outcome = { state: "spent" } | { state: "uncharged" } | { state: "returned"; refundTx: string; received: bigint };
 
+/** Moves a held entry to what its payment came to; false when its refund is already counted for others among `all`. */
+export function closes(entry: Entry, outcome: Exclude<Outcome, { state: "uncharged" }>, all: Entry[]): boolean {
+  if (outcome.state === "returned") {
+    // One transfer gives back only what it moved, however many orders name it.
+    const claimed = all.reduce((total, one) => (one.refundTx === outcome.refundTx ? total + one.amount : total), 0n);
+    if (claimed + entry.amount > outcome.received) return false;
+    entry.refundTx = outcome.refundTx;
+  }
+  entry.state = outcome.state;
+  return true;
+}
+
 export interface Budgets {
   /** Creates the budget, or changes its limit and keeps what is counted. */
   set(name: string, limit: bigint): Promise<void>;
@@ -152,15 +164,7 @@ export function budgetFile(path: string, paying: { network: string; desk: string
         const entry = budget.entries.find(({ id }) => id === share.id);
         if (entry?.state !== "held") return false;
         if (outcome.state === "uncharged") budget.entries.splice(budget.entries.indexOf(entry), 1);
-        else {
-          if (outcome.state === "returned") {
-            // One transfer gives back only what it moved, however many orders name it.
-            const claimed = budgets.flatMap(({ entries }) => entries).reduce((total, one) => (one.refundTx === outcome.refundTx ? total + one.amount : total), 0n);
-            if (claimed + entry.amount > outcome.received) return false;
-            entry.refundTx = outcome.refundTx;
-          }
-          entry.state = outcome.state;
-        }
+        else if (!closes(entry, outcome, budgets.flatMap(({ entries }) => entries))) return false;
         await write(budgets);
         return true;
       }),
