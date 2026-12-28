@@ -75,6 +75,12 @@ export function readMessage(chainId: number, order: string, expires: number): st
   return `BrainChain read v1\nchain ${chainId}\norder ${id}\nroute GET /x402/tasks/${id}\nexpires ${expires}`;
 }
 
+/** What the wallet that paid signs to have an order's notices sent to `url`, or stopped when it is empty. */
+export function noticesMessage(chainId: number, order: string, url: string): string {
+  const id = order.toLowerCase();
+  return `BrainChain notices v1\nchain ${chainId}\norder ${id}\nroute POST /x402/tasks/${id}/notices\nhash ${keccak256(toBytes(url))}`;
+}
+
 export interface DeskOptions {
   config: Config;
   /** A function is called when a payment is about to be signed, so a desk can exist before its key does. */
@@ -1215,6 +1221,37 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     return { ...view, ...guidance(view, config) };
   }
 
+  /** Has an order's notices sent to `url`, or stopped when it is empty. The desk keeps the last address, so sending one again changes nothing. */
+  async function setNotices(order: string, url: string): Promise<unknown> {
+    const signature = await account().signMessage({ message: noticesMessage(config.brainchainId, order, url) });
+    const unconfirmed = (cause: string, after = 30) => ({
+      order,
+      error: `${cause} The request may have arrived. Send it again after retryAfterSeconds: BrainChain keeps one address for an order.`,
+      retryAfterSeconds: after,
+    });
+    let response: Response;
+    try {
+      response = await fetchImpl(`${endpoint}/${order}/notices`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url, signature }),
+        redirect: "error",
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (error) {
+      return unconfirmed(`BrainChain did not confirm the request (${firstLine(error)}).`);
+    }
+    const reply = await jsonObject(response);
+    if (response.ok && reply?.url === url) {
+      if (url === "") return { order, url, next: "Stopped. BrainChain deleted the address and sends no more notices for this order." };
+      return { order, url, ...(typeof reply.signer === "string" ? { signer: reply.signer } : {}), next: `BrainChain posts to this address when the order is graded, ruled on, paid or refunded. Check each notice with brainchain_check_notice, then read the order with brainchain_get_task.` };
+    }
+    if (response.ok || response.status >= 500 || RETRY_LATER.has(response.status)) return unconfirmed(`BrainChain answered ${response.status}.`, retryAfter(response));
+    const said = typeof reply?.error === "string" ? reply.error.trim() : "";
+    if (response.status === 404 && (!said || said === NO_ROUTE)) throw new Error("BrainChain does not send notices on this network yet. Read the order with brainchain_get_task instead.");
+    throw new Error(said || `BrainChain answered ${response.status}.`);
+  }
+
   /** A grade's verdict as the desk keeps it; reading it is free and needs no key. */
   async function getGrade(id: string): Promise<unknown> {
     let response: Response;
@@ -1254,7 +1291,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     paid.set(keyed("grade", id), { at: Date.now(), forget: () => {} });
   }
 
-  return { post, budget, openTasks, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
+  return { post, budget, openTasks, get, setNotices, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
 }
 
 /** A payment the wallet's own limits or the desk turned down, so nothing was charged and sending it again changes nothing yet. */

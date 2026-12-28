@@ -20,6 +20,7 @@ import { MAX_WORK_BYTES, RECORD_PAGE, REFUNDS } from "./exams.js";
 import { blockOf, ChainError, inTurn, tokenFacts, type Moment } from "./history.js";
 import { MAKERS_NAME, MAKERS_TOOL, readMakerHoldings, type MakerBoard } from "./makers.js";
 import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap, type MarketCapBoard } from "./marketcap.js";
+import { CHECK_NOTICE_NAME, CHECK_NOTICE_TOOL, checkNotice, MAX_NOTICE_BODY, MAX_NOTICE_URL, NOTICE_HEADER, SET_NOTICES_NAME, setNoticesTool, type NoticeCheck } from "./notices.js";
 import { OPEN_NAME, openTasksTool } from "./orders.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL, traceOutcomes, traceQuery } from "./outcomes.js";
 import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
@@ -531,6 +532,8 @@ export interface Desk {
   /** Every task on this machine's record that has not settled, as the desk reads it now. */
   openTasks(): Promise<unknown>;
   get(order: string): Promise<unknown>;
+  /** Signs and sends the address an order's notices go to; an empty one stops them. */
+  setNotices(order: string, url: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
   examInfo(): Promise<unknown>;
@@ -886,6 +889,15 @@ export function checkWork(input: Record<string, unknown>): { sitting: string; it
   return { sitting, item: input.item as number, text: input.text };
 }
 
+/** The desk decides which hosts it posts to; this only stops what it could never take, before anything is signed. */
+function noticeUrl(value: unknown): string {
+  if (typeof value !== "string") throw new Error("url must be the https address to send notices to, or an empty string to stop them.");
+  const url = value.trim();
+  if (url.length > MAX_NOTICE_URL) throw new Error(`url is longer than ${count(MAX_NOTICE_URL)} characters.`);
+  if (url && (!URL.canParse(url) || new URL(url).protocol !== "https:")) throw new Error("url must be an https address, or an empty string to stop the notices.");
+  return url;
+}
+
 export function reply(value: unknown, isError = false): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }], isError };
 }
@@ -955,6 +967,8 @@ export interface Readers {
   symbols(symbol: string): Promise<SymbolRow[]>;
   /** A wallet's calls, as the watcher read them from BrainChain's DecisionLog. */
   calls(caller: string): Promise<IndexedCall[]>;
+  /** Whether BrainChain sent a notice, by the key its chain names. */
+  checkNotice(body: string, signature: string): Promise<NoticeCheck>;
   /** Tasks posted with one brief, side by side. */
   compare(tasks: TaskRef[]): Promise<Comparison>;
 }
@@ -975,6 +989,7 @@ const READERS: Readers = {
   watch: (request) => createWatch(new URL(HOSTED_WATCH_URL), request),
   unwatch: (id, manageToken) => removeWatch(new URL(HOSTED_WATCH_URL), id, manageToken),
   calls: (caller) => readCalls(new URL(HOSTED_WATCH_URL), caller),
+  checkNotice: (body, signature) => checkNotice(resolveConfig({}), body, signature),
   compare: (tasks) => compareTasks(resolveConfig({}), tasks),
   dataset: () => (published ??= datasetReader(undefined)).load(),
   symbols: (symbol) => (published ??= datasetReader(undefined)).symbol(symbol),
@@ -997,7 +1012,7 @@ export async function callTool(
   signal?: AbortSignal,
   proofs?: LeanProofs,
 ): Promise<CallToolResult> {
-  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls, compare } = { ...READERS, ...readers };
+  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls, checkNotice, compare } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
   const refusal = refused.get(name);
   if (refusal !== undefined) return reply({ error: refusal }, true);
@@ -1039,6 +1054,22 @@ export async function callTool(
       const order = text("order", input.order).toLowerCase();
       if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error("order must be the 0x-prefixed, 64-character hex id that brainchain_post_task returned.");
       return orderReply(await desk.get(order));
+    }
+    if (name === SET_NOTICES_NAME) {
+      refuseUnknownFields(input, setNoticesTool().inputSchema);
+      const order = text("order", input.order).toLowerCase();
+      if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error("order must be the 0x-prefixed, 64-character hex id that brainchain_post_task returned.");
+      return reply(await desk.setNotices(order, noticeUrl(input.url)));
+    }
+    if (name === CHECK_NOTICE_NAME) {
+      refuseUnknownFields(input, CHECK_NOTICE_TOOL.inputSchema);
+      const { body } = input;
+      // Not trimmed: the signature is over the bytes as they arrived.
+      if (typeof body !== "string" || !body) throw new Error("body must be the request's body, exactly as it was received.");
+      if (body.length > MAX_NOTICE_BODY) throw new Error(`body is ${count(body.length)} UTF-16 units; a notice is never over ${count(MAX_NOTICE_BODY)}.`);
+      const signature = text("signature", input.signature).trim();
+      if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) throw new Error(`signature must be the request's ${NOTICE_HEADER} header: 0x and 130 hex characters.`);
+      return reply(await checkNotice(body, signature));
     }
     if (name === COMPARE_NAME) {
       refuseUnknownFields(input, COMPARE_TOOL.inputSchema);

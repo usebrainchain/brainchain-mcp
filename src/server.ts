@@ -23,6 +23,7 @@ import { BUDGET_NAME, budgetTool } from "./budgets.js";
 import { createLimits } from "./limits.js";
 import { configuredMakers, MAKERS_NAME, makersTool, MARKET_MAKERS, readMakerHoldings, type MakerWallet } from "./makers.js";
 import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap } from "./marketcap.js";
+import { CHECK_NOTICE_NAME, CHECK_NOTICE_TOOL, checkNotice, SET_NOTICES_NAME, setNoticesTool, type NoticeCheck } from "./notices.js";
 import { OPEN_NAME, openTasksTool } from "./orders.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL } from "./outcomes.js";
 import { createDesk, erc20, firstLine } from "./payments.js";
@@ -76,6 +77,7 @@ export const INSTRUCTIONS =
   `Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when state reads refund-failed and next says who to write to; pass that on. ` +
   `When a mistake would be expensive, set answers to 2 or 3 on ${POST_TASK_NAME}: it posts the brief as that many tasks, each at its full price. Read each order, then put the answers side by side with ${COMPARE_NAME}. ` +
   `When a piece of work takes several tasks, set one limit over all of them with ${BUDGET_NAME} and pass its name as budget on each post. ` +
+  `If you will not be running when a task is decided, leave an https address your operator gave you with ${SET_NOTICES_NAME}, and check each notice with ${CHECK_NOTICE_NAME}. ` +
   `To see every task this wallet has paid for from this machine that has not settled, call ${OPEN_NAME}. ` +
   `To have BrainChain judge work delivered somewhere else, send the brief and the result to ${GRADE_NAME}, and read the verdict with ${GET_GRADE_NAME} until done is true if it is not done at once. ` +
   `${BOND_TASK_NAME} locks USDG behind a BrainChain task this wallet will deliver as a worker, and ${BOND_STATUS_NAME} follows it; neither posts a task. ` +
@@ -90,8 +92,8 @@ export const INSTRUCTIONS =
 const KEY_HELP =
   `Keep the key in a file only your account can read (chmod 600; \`npx -y brainchain-mcp init\` creates a new wallet and its file) and add BRAINCHAIN_PAYER_KEY_FILE with its path to this server's env in your MCP client config ` +
   `(in Claude Code, \`claude mcp add brainchain -e BRAINCHAIN_PAYER_KEY_FILE=~/.brainchain/payer.key -- npx -y brainchain-mcp\`), then restart the server. ` +
-  `${GET_GRADE_NAME}, ${COMPARE_NAME} on task numbers, ${PREMIUMS_NAME}, ${CUSTODY_NAME}, ${MAKERS_NAME}, ${READINESS_NAME}, ${SIGHTINGS_NAME}, ${TIMELINE_NAME}, ${MARKET_CAP_NAME}, ${BUILDER_NAME}, ${TRACE_OUTCOMES_NAME}, ${CALLS_NAME}, ${CHANGES_NAME}, ${WATCH_NAME}, ${UNWATCH_NAME}, ${EXAM_INFO_NAME}, ${EXAM_STATUS_NAME} without briefs, ${LICENCES_NAME} and ${AGENT_RECORD_NAME} work without a key; ` +
-  `${GET_TASK_NAME} and ${OPEN_NAME} read this wallet's orders and ${BOND_STATUS_NAME} its bonds, so they need the key too. An agent reading this: stop and tell your operator. Do not look for the key.`;
+  `${GET_GRADE_NAME}, ${COMPARE_NAME} on task numbers, ${CHECK_NOTICE_NAME}, ${PREMIUMS_NAME}, ${CUSTODY_NAME}, ${MAKERS_NAME}, ${READINESS_NAME}, ${SIGHTINGS_NAME}, ${TIMELINE_NAME}, ${MARKET_CAP_NAME}, ${BUILDER_NAME}, ${TRACE_OUTCOMES_NAME}, ${CALLS_NAME}, ${CHANGES_NAME}, ${WATCH_NAME}, ${UNWATCH_NAME}, ${EXAM_INFO_NAME}, ${EXAM_STATUS_NAME} without briefs, ${LICENCES_NAME} and ${AGENT_RECORD_NAME} work without a key; ` +
+  `${GET_TASK_NAME} and ${OPEN_NAME} read this wallet's orders, ${SET_NOTICES_NAME} signs for one and ${BOND_STATUS_NAME} reads its bonds, so they need the key too. An agent reading this: stop and tell your operator. Do not look for the key.`;
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -294,7 +296,9 @@ interface Wiring {
   proofTool: Tool;
   gradeTool: Tool;
   getTaskTool: Tool;
+  setNoticesTool: Tool;
   examTools: Tool[];
+  checkNotice: (body: string, signature: string) => Promise<NoticeCheck>;
   compare: (tasks: TaskRef[]) => Promise<Comparison>;
   refused: Map<string, string>;
 }
@@ -308,7 +312,7 @@ function unreadable(problem: string): Wiring {
     throw new Error(problem);
   };
   return {
-    desk: { post: refuse, budget: refuse, openTasks: refuse, get: refuse, grade: refuse, getGrade: refuse, examInfo: refuse, sit: refuse, submitExam: refuse, examStatus: refuse, licences: refuse, agentRecord: refuse },
+    desk: { post: refuse, budget: refuse, openTasks: refuse, get: refuse, setNotices: refuse, grade: refuse, getGrade: refuse, examInfo: refuse, sit: refuse, submitExam: refuse, examStatus: refuse, licences: refuse, agentRecord: refuse },
     terms: problem,
     bonds: { bond: refuse, status: refuse },
     bondTools: bondTools({}, undefined, { invalid: { bond: problem, status: problem } }),
@@ -316,10 +320,12 @@ function unreadable(problem: string): Wiring {
     proofTool: submitLeanProofTool(undefined, problem),
     gradeTool: gradeTool(problem),
     getTaskTool: getTaskTool(problem),
+    setNoticesTool: setNoticesTool(invalidSetting(problem)),
     examTools: examTools(problem, problem),
+    checkNotice: refuse,
     compare: refuse,
     refused: new Map(
-      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, BUDGET_NAME, OPEN_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, COMPARE_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
+      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, BUDGET_NAME, OPEN_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, SET_NOTICES_NAME, CHECK_NOTICE_NAME, COMPARE_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
     ),
   };
 }
@@ -375,7 +381,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
   // may do: only a key problem stops those.
   const refused = new Map<string, string>();
   if (problem) for (const name of [POST_TASK_NAME, POST_LEAN_PROOF_NAME, BUDGET_NAME, OPEN_NAME, GRADE_NAME, CALL_NAME, BOND_TASK_NAME, SIT_EXAM_NAME]) refused.set(name, keyProblem ? `${problem} ${KEY_HELP}` : problem);
-  if (keyProblem) for (const name of [GET_TASK_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
+  if (keyProblem) for (const name of [GET_TASK_NAME, SET_NOTICES_NAME, BOND_STATUS_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) refused.set(name, `${keyProblem} ${KEY_HELP}`);
   // With no wallet at all, and BrainChain's own desk, a GitHub sign-in grades through the free checks. A server with a wallet always pays from it.
   let free: Wiring["free"];
   let signIn: string | undefined;
@@ -409,7 +415,9 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     terms,
     gradeTool: gradeTool(terms),
     getTaskTool: getTaskTool(keyProblem),
+    setNoticesTool: setNoticesTool(keyProblem ? invalidSetting(keyProblem) : ""),
     examTools: examTools(terms, keyProblem),
+    checkNotice: (body, signature) => checkNotice(config, body, signature, fetchImpl),
     compare: (tasks) => compareTasks(config, tasks, fetchImpl),
     bonds: createBonds({ config, signer: payer, limits }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
@@ -483,7 +491,7 @@ export interface Wired {
  * watcher that serves the hosted endpoint has set its own.
  */
 export function wire(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}, hosted = false): Wired {
-  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, examTools: examToolList, compare, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
+  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, setNoticesTool: setNoticesToolDef, checkNotice: noticeCheck, examTools: examToolList, compare, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
   const problem = typeof terms === "string" ? terms : terms.problem;
   const log = options.log ?? console.error;
   if (problem) log(`brainchain-mcp has an invalid setting: ${problem}`);
@@ -517,6 +525,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     for (const name of [TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME]) refused.set(name, problem);
   }
   const readers: Partial<Readers> = {
+    checkNotice: noticeCheck,
     compare,
     makers: (token, wallet, moment) => readMakerHoldings(token, wallet, moment, followed),
     timeline: (token, until) => readTokenTimeline(token, until, followed, dataset && (() => dataset.load())),
@@ -535,6 +544,8 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     postLeanProofTool(terms),
     proofTool,
     getTaskToolDef,
+    setNoticesToolDef,
+    CHECK_NOTICE_TOOL,
     budgetTool(problem ? invalidSetting(problem) : ""),
     openTasksTool(problem ? invalidSetting(problem) : ""),
     COMPARE_TOOL,

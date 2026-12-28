@@ -14,6 +14,7 @@ import { SERVE_LIMITS, serveEvents, type ServeLimits } from "./watch/serve.js";
 
 const GRADE = `0x${"ab".repeat(32)}`;
 const KEYLESS = [
+  "brainchain_check_notice",
   "brainchain_compare_tasks",
   "brainchain_get_grade",
   "brainchain_stock_premiums",

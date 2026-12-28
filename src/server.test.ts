@@ -20,6 +20,7 @@ import { resolveConfig } from "./config.js";
 import { CUSTODY_NAME } from "./custody.js";
 import { MAKERS_NAME } from "./makers.js";
 import { MARKET_CAP_NAME } from "./marketcap.js";
+import { CHECK_NOTICE_NAME, SET_NOTICES_NAME } from "./notices.js";
 import { OPEN_NAME } from "./orders.js";
 import { BUILDER_NAME } from "./builder.js";
 import { CALL_NAME, CALLS_NAME } from "./calls.js";
@@ -86,7 +87,7 @@ describe("the server", () => {
     expect(client.getServerVersion()).toMatchObject({ name: "brainchain", title: "BrainChain" });
     expect(client.getInstructions()).toBe(INSTRUCTIONS);
     const { tools } = await client.listTools();
-    expect(tools.map((tool) => tool.name)).toEqual([POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, BUDGET_NAME, OPEN_NAME, COMPARE_NAME, GRADE_NAME, GET_GRADE_NAME, PREMIUMS_NAME, CUSTODY_NAME, MAKERS_NAME, READINESS_NAME, SIGHTINGS_NAME, TIMELINE_NAME, MARKET_CAP_NAME, BUILDER_NAME, TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME, CHANGES_NAME, WATCH_NAME, UNWATCH_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, ...EXAM_TOOLS]);
+    expect(tools.map((tool) => tool.name)).toEqual([POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, SET_NOTICES_NAME, CHECK_NOTICE_NAME, BUDGET_NAME, OPEN_NAME, COMPARE_NAME, GRADE_NAME, GET_GRADE_NAME, PREMIUMS_NAME, CUSTODY_NAME, MAKERS_NAME, READINESS_NAME, SIGHTINGS_NAME, TIMELINE_NAME, MARKET_CAP_NAME, BUILDER_NAME, TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME, CHANGES_NAME, WATCH_NAME, UNWATCH_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, ...EXAM_TOOLS]);
 
     const post = await client.callTool({ name: POST_TASK_NAME, arguments: task });
     expect(post.isError).toBe(true);
@@ -148,7 +149,7 @@ describe("the server", () => {
       expect(logged[0]).toContain(problem);
 
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(31);
+      expect(tools).toHaveLength(33);
       const description = tools.find((tool) => tool.name === POST_TASK_NAME)!.description!;
       expect(description.startsWith(`Invalid setting: ${problem}`)).toBe(true);
       expect(description).not.toMatch(/USDG|USDC/);
@@ -162,6 +163,8 @@ describe("the server", () => {
         { name: GET_TASK_NAME, arguments: { order } },
         { name: BUDGET_NAME, arguments: { name: "report", limit: "5" } },
         { name: OPEN_NAME, arguments: {} },
+        { name: SET_NOTICES_NAME, arguments: { order, url: "https://agent.example/notices" } },
+        { name: CHECK_NOTICE_NAME, arguments: { body: "{}", signature: `0x${"1".repeat(130)}` } },
         { name: COMPARE_NAME, arguments: { tasks: ["1", "2"] } },
         { name: GRADE_NAME, arguments: grade },
         { name: GET_GRADE_NAME, arguments: { grade: order } },
@@ -308,8 +311,8 @@ describe("the server", () => {
       expect(logged).toHaveLength(1);
       expect(logged[0]).toContain(problem);
       const { tools } = await client.listTools();
-      // Reading an order or a bond, delivering an exam item and sending a Lean proof need the key too, and so do a budget and the list of open tasks, so all ten tools lead with the problem.
-      for (const name of [POST_TASK_NAME, BUDGET_NAME, OPEN_NAME, GET_TASK_NAME, GRADE_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) {
+      // Reading an order or a bond, delivering an exam item and sending a Lean proof need the key too, and so do a budget, the list of open tasks and an address for notices, so all eleven tools lead with the problem.
+      for (const name of [POST_TASK_NAME, BUDGET_NAME, OPEN_NAME, GET_TASK_NAME, SET_NOTICES_NAME, GRADE_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, SUBMIT_LEAN_PROOF_NAME]) {
         expect(tools.find((tool) => tool.name === name)!.description).toMatch(/^Invalid setting: /);
         expect(tools.find((tool) => tool.name === name)!.description).toContain(problem);
       }
@@ -435,9 +438,9 @@ describe("the server", () => {
     }
     const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
     expect(readme).toContain(
-      "A key it cannot use stops `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, `brainchain_budget` and `brainchain_open_tasks`, which read this wallet's orders, and `brainchain_bond_status`, which reads its bonds; `brainchain_get_grade` needs no key and keeps working, as do `brainchain_compare_tasks` on task numbers and the tools that read the exam, a sitting, an agent's licences and its record.",
+      "A key it cannot use stops `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, `brainchain_set_notices`, which signs each address, `brainchain_budget` and `brainchain_open_tasks`, which read this wallet's orders, and `brainchain_bond_status`, which reads its bonds; `brainchain_get_grade` needs no key and keeps working, as do `brainchain_check_notice`, `brainchain_compare_tasks` on task numbers and the tools that read the exam, a sitting, an agent's licences and its record.",
     );
-    expect(readme).toContain("A setting only payments read stops just the six tools that pay, `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`, as well as `brainchain_budget` and `brainchain_open_tasks`; the other twenty-three keep working.");
+    expect(readme).toContain("A setting only payments read stops just the six tools that pay, `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`, as well as `brainchain_budget` and `brainchain_open_tasks`; the other twenty-five keep working.");
     expect(readme).toContain("`brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam` spend from the wallet");
     expect(readme).toContain("stops every tool but `brainchain_stock_premiums`, `brainchain_custody_additions`, `brainchain_market_maker_holdings`, `brainchain_token_readiness`, `brainchain_token_sightings`, `brainchain_token_timeline`, `brainchain_token_market_cap`, `brainchain_token_builder`, `brainchain_trace_outcomes`, `brainchain_calls`, `brainchain_changes`, `brainchain_watch` and `brainchain_unwatch`.");
     expect(readme).toContain("`BRAINCHAIN_STATE_DIR` (including a folder that cannot hold the daily limit's record when `BRAINCHAIN_DAILY_UNITS` is set)");

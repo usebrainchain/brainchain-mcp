@@ -12,6 +12,7 @@ import { COMPARE_NAME } from "./compare.js";
 import { CUSTODY_NAME } from "./custody.js";
 import { MAKERS_NAME } from "./makers.js";
 import { MARKET_CAP_NAME } from "./marketcap.js";
+import { CHECK_NOTICE_NAME } from "./notices.js";
 import { TRACE_OUTCOMES_NAME } from "./outcomes.js";
 import { PREMIUMS_NAME } from "./premiums.js";
 import { READINESS_NAME } from "./readiness.js";
@@ -26,6 +27,7 @@ import { AGENT_RECORD_NAME, EXAM_INFO_NAME, GET_GRADE_NAME, LICENCES_NAME, reply
  * get_task, since the desk answers an order only to the wallet that paid for it.
  */
 export const HOSTED_TOOLS: ReadonlySet<string> = new Set([
+  CHECK_NOTICE_NAME,
   COMPARE_NAME,
   GET_GRADE_NAME,
   PREMIUMS_NAME,
