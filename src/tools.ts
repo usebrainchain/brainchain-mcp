@@ -28,6 +28,7 @@ import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from ".
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
 import { MIN_BOND, MISSED_TO } from "./shipped.js";
 import { readTokenSightings, SIGHTINGS_NAME, SIGHTINGS_TOOL, SightingsError, type SightingsBoard } from "./sightings.js";
+import { SIMILAR_NAME, SIMILAR_TOOL, similarTasks } from "./similar.js";
 import { readTokenTimeline, TIMELINE_NAME, TIMELINE_TOOL, type TimelineBoard } from "./timeline.js";
 
 /** What the post tool tells the model about cost and settlement on the configured network. */
@@ -971,6 +972,8 @@ export interface Readers {
   checkNotice(body: string, signature: string): Promise<NoticeCheck>;
   /** Tasks posted with one brief, side by side. */
   compare(tasks: TaskRef[]): Promise<Comparison>;
+  /** How past tasks of a draft's kind ended. */
+  similar(title: string, brief: string): Promise<unknown>;
 }
 
 let published: ReturnType<typeof datasetReader> | undefined;
@@ -991,6 +994,7 @@ const READERS: Readers = {
   calls: (caller) => readCalls(new URL(HOSTED_WATCH_URL), caller),
   checkNotice: (body, signature) => checkNotice(resolveConfig({}), body, signature),
   compare: (tasks) => compareTasks(resolveConfig({}), tasks),
+  similar: (title, brief) => similarTasks(resolveConfig({}))(title, brief),
   dataset: () => (published ??= datasetReader(undefined)).load(),
   symbols: (symbol) => (published ??= datasetReader(undefined)).symbol(symbol),
   cutOf: async (moment) =>
@@ -1012,7 +1016,7 @@ export async function callTool(
   signal?: AbortSignal,
   proofs?: LeanProofs,
 ): Promise<CallToolResult> {
-  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls, checkNotice, compare } = { ...READERS, ...readers };
+  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls, checkNotice, compare, similar } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
   const refusal = refused.get(name);
   if (refusal !== undefined) return reply({ error: refusal }, true);
@@ -1076,6 +1080,11 @@ export async function callTool(
       const { tasks } = input;
       if (!Array.isArray(tasks) || tasks.length < 2 || tasks.length > MAX_COMPARED) throw new Error(`tasks must be a list of two to ${MAX_COMPARED} tasks.`);
       return comparisonReply(await compare(await Promise.all(tasks.map((task) => taskRef(desk, task)))));
+    }
+    if (name === SIMILAR_NAME) {
+      refuseUnknownFields(input, SIMILAR_TOOL.inputSchema);
+      const draft = text("brief", input.brief, 32_000);
+      return reply(await similar(input.title === undefined ? "" : text("title", input.title, 120), draft));
     }
     if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {

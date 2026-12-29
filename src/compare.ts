@@ -28,7 +28,7 @@ const decisionLogAbi = parseAbi(["function get(uint256 id) view returns ((uint8 
 /** TaskBoard.Status, by number. */
 const STATUS = ["none", "open", "hired", "submitted", "graded", "disputed", "paid", "refunded", "ruled", "appealed"] as const;
 /** TaskBoard.RefundReason, by number. */
-const REFUNDS = ["no worker was hired before the deadline", "the worker did not deliver before the deadline", "the work was not graded in time", "the work was not accepted", "BrainChain ruled for the poster"];
+export const REFUNDS = ["no worker was hired before the deadline", "the worker did not deliver before the deadline", "the work was not graded in time", "the work was not accepted", "BrainChain ruled for the poster"];
 /** BrainChain's own workers. The board names each by the hash of its name, and an outside worker by its address. */
 const HOUSE = new Map(["claude", "gpt", "gemini", "grok", "deepseek"].map((name) => [keccak256(toBytes(name)), name]));
 const NOBODY = `0x${"0".repeat(64)}`;
@@ -78,7 +78,7 @@ const listed = (ids: string[]) => (ids.length < 2 ? ids.join("") : `${ids.slice(
 const tasksNamed = (ids: string[]) => `${ids.length === 1 ? "Task" : "Tasks"} ${listed(ids)}`;
 
 /** The brief a task was posted with, as the board carries it; undefined when it is private or is not the text the board's hash names. */
-function briefOf(uri: string, hash: Hex): Record<string, unknown> | undefined {
+export function briefOf(uri: string, hash: Hex): Record<string, unknown> | undefined {
   const [head, data] = uri.split(",", 2);
   if (head !== "data:application/json;base64" || data === undefined) return undefined;
   const bytes = Buffer.from(data, "base64");
