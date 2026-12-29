@@ -133,7 +133,7 @@ export function openReport({ wallet, open, held, tasks, problem, note }: OpenTas
 }
 
 /** A title and the desk's words go to a terminal, which would act on control characters in them. */
-const printable = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
+export const printable = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
 
 /** `lead` names the setting that stops this tool, when there is one. */
 export function openTasksTool(lead = ""): Tool {

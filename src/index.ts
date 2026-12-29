@@ -48,6 +48,10 @@ Usage:
   brainchain-mcp open            List every task the wallet has paid for from this machine that has not settled, with the
                                  amount held, the deadline and what can still be done about it. Pays nothing. Exits 0
                                  when every task was read, and 2 when one could not be or the record is incomplete.
+  brainchain-mcp spending [<wallet>] [--days <n>]
+                                 Compare every payment the wallet made to BrainChain on Base and Robinhood Chain with the
+                                 payments the agent on this machine recorded, and list any it left out. Pays nothing and,
+                                 given an address, needs no key. See brainchain-mcp spending --help.
   brainchain-mcp watch           Watch public sources for changes about Robinhood Chain tokens, keep them in a log
                                  and serve them to brainchain_changes. See brainchain-mcp watch --help.
   brainchain-mcp solve [<problem> <file>]
@@ -77,8 +81,8 @@ Environment:
   BRAINCHAIN_DAILY_UNITS      Maximum the wallet pays per UTC day, on either chain, kept across restarts (default: no daily limit).
   BRAINCHAIN_MAX_BOND_UNITS   Maximum locked in one delivery bond on Shipped (default 10000000 = 10 USDG); bonds also draw on
                               the budget and the daily limit.
-  BRAINCHAIN_STATE_DIR        Where the daily limit's record, the budgets and the record of posted tasks are kept (default
-                              ~/.brainchain). Absolute or starting with ~/.
+  BRAINCHAIN_STATE_DIR        Where the daily limit's record, the budgets and the records of tasks and payments are kept
+                              (default ~/.brainchain). Absolute or starting with ~/.
   BRAINCHAIN_MAKER_WALLETS    More wallets for brainchain_market_maker_holdings and brainchain_token_timeline to follow, as
                               Name=0xAddress separated by commas (at most 20). Nobody checks whose wallets they are; their
                               entries say source configured.
@@ -127,14 +131,19 @@ if (solve && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(solve.SOLVE_USAGE);
   process.exit(0);
 }
+const spending = command === "spending" ? await import("./spending.js") : undefined;
+if (spending && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(spending.SPENDING_USAGE);
+  process.exit(0);
+}
 if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || again ? 4 : 3];
-if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && extra !== undefined) {
+if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && extra !== undefined) {
   fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
 }
 
@@ -169,6 +178,10 @@ if (command === undefined) {
   process.exitCode = await claim
     .runClaim(process.argv.slice(3), { env: process.env, version, fetch, log: (line) => console.log(line) })
     .catch((error: unknown) => fail(error instanceof claim.ClaimUsageError ? `${error.message}\n\n${claim.CLAIM_USAGE}` : error instanceof Error ? error.message : String(error)));
+} else if (spending) {
+  process.exitCode = await spending
+    .runSpending(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
+    .catch((error: unknown) => fail(error instanceof spending.SpendingUsageError ? `${error.message}\n\n${spending.SPENDING_USAGE}` : error instanceof Error ? error.message : String(error)));
 } else if (command === "login") {
   process.exitCode = await runLogin(process.env, version, { again }).catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
 } else if (command === "init") {

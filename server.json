@@ -92,7 +92,7 @@
         },
         {
           "name": "BRAINCHAIN_STATE_DIR",
-          "description": "Folder where the daily total, the budgets and the record of posted tasks are kept, one file of each per network and wallet. Defaults to ~/.brainchain.",
+          "description": "Folder where the daily total, the budgets and the records of tasks and payments are kept, one file of each per network and wallet. Defaults to ~/.brainchain.",
           "isRequired": false,
           "format": "filepath"
         },

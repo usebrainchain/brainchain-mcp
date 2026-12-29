@@ -11,6 +11,7 @@ import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMess
 import { stateDirProblem } from "./daily.js";
 import { createLimits, type Hold, type Limits, type Refusal } from "./limits.js";
 import { heldBy, NOTE, orderFile, type OpenTask, type OpenTasks, type Order, type Orders } from "./orders.js";
+import { nonceOf, paymentRecord, type Paid } from "./record.js";
 import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
 
 const BUDGET_REASON = "budget";
@@ -206,6 +207,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   /** Orders whose record could not be written, kept for as long as this process runs. */
   const unrecorded = new Map<string, Order>();
   let record: Orders | undefined;
+  const recordPayment = paymentRecord(config, () => account().address);
   const orders = () => {
     const problem = stateDirProblem(config.stateDir, "record of posted tasks");
     if (problem) throw new Error(problem);
@@ -647,6 +649,9 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       // On disk before it is sent, so a payment that outlives this process can still be looked up. A throw here stops the payment.
       if (payment.hold?.share) await limits.budgets().signed(payment.hold.share, orderIdOf(paymentPayload));
       await signed?.(orderIdOf(paymentPayload), payment.hold?.amount ?? 0n);
+      // A payment that could not be written down still goes ahead, and `spending` lists it as not on record.
+      const paid = { ...payment.buys, id: orderIdOf(paymentPayload), amount: String(payment.hold?.amount ?? 0n), at: Date.now(), network: config.network, nonce: nonceOf(paymentPayload) };
+      await recordPayment(paid).catch(() => undefined);
       payment.signed = paymentPayload;
     });
     client.onPaymentCreationFailure(async () => {
@@ -679,14 +684,14 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const url = route[kind];
     const withdrawn = `The call was cancelled before any payment was signed, so nothing was ${kind === "task" ? "posted" : "graded"}. Nothing was charged.`;
     if (cancel?.aborted) throw new Error(withdrawn);
-    const payment: Payment = {};
+    const title = "job" in body ? `Lean proof of ${body.decl}` : (body.title ?? "");
+    const payment: Payment = { buys: { kind, title } };
     const price = () => `${formatUnits(payment.hold?.amount ?? 0n)} ${config.token}`;
     const receipt = (id: string) => {
       if (payment.hold) held.set(keyed(kind, id), payment.hold);
       return kind === "task" ? { order: id, price: price(), statusUrl: `${endpoint}/${id}`, ...(budget === undefined ? {} : { budget }) } : { grade: id, price: price(), statusUrl: `${gradesEndpoint}/${id}` };
     };
 
-    const title = "job" in body ? `Lean proof of ${body.decl}` : (body.title ?? "");
     const note = (order: string, amount: bigint) => remember({ id: order, order, title, amount, token: config.token, at: Date.now(), network: config.network, desk: config.desk, state: "held" });
 
     const limit = timeLimit();
@@ -947,7 +952,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const at = Math.floor(Date.now() / 1000);
     const signature = await wallet.signMessage({ message: sittingMessage(config.brainchainId, agent, request.class, at) });
     const body = JSON.stringify({ agent, class: request.class, wallet: wallet.address, at, signature });
-    const payment: Payment = {};
+    const payment: Payment = { buys: { kind: "exam", title: `agent ${request.agentId}, class ${request.class}` } };
     const limit = timeLimit();
     try {
       const answer = await payingFetch(payment, price, limit.signal, true)(route.exam, { method: "POST", headers: { "content-type": "application/json" }, body }).catch(failure);
@@ -1372,6 +1377,7 @@ const PAYMENT_HEADERS = ["payment-signature", "x-payment"];
 
 /** One payment as it goes: what it holds against the limits, what was signed, and the header it left in. */
 interface Payment {
+  buys: Pick<Paid, "kind" | "title">;
   hold?: Hold;
   signed?: { payload: unknown };
   header?: [string, string];
