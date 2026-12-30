@@ -61,6 +61,8 @@ Usage:
                                  Compare every payment the wallet made to BrainChain on Base and Robinhood Chain with the
                                  payments the agent on this machine recorded, and list any it left out. Pays nothing and,
                                  given an address, needs no key. See brainchain-mcp spending --help.
+  brainchain-mcp budget          Set one budget for several agents, let each draw on it with a token of its own, and answer
+                                 them before they pay. See brainchain-mcp budget --help.
   brainchain-mcp watch           Watch public sources for changes about Robinhood Chain tokens, keep them in a log
                                  and serve them to brainchain_changes. See brainchain-mcp watch --help.
   brainchain-mcp solve [<problem> <file>]
@@ -88,6 +90,9 @@ Environment:
                               it gives way to the price of an exam sitting for that one payment; set, it holds for one too.
   BRAINCHAIN_BUDGET_UNITS     Maximum paid in total while the server runs (default 10000000 = 10 USDC or USDG).
   BRAINCHAIN_DAILY_UNITS      Maximum the wallet pays per UTC day, on either chain, kept across restarts (default: no daily limit).
+  BRAINCHAIN_SHARED_BUDGET_URL, BRAINCHAIN_SHARED_BUDGET_TOKEN
+                              One budget drawn on with other agents: the address of a running \`brainchain-mcp budget serve\`
+                              and this agent's token for it. Nothing is signed while it cannot be reached.
   BRAINCHAIN_MAX_BOND_UNITS   Maximum locked in one delivery bond on Shipped (default 10000000 = 10 USDG); bonds also draw on
                               the budget and the daily limit.
   BRAINCHAIN_STATE_DIR        Where the daily limit's record, the budgets and the records of tasks and payments are kept
@@ -156,14 +161,19 @@ if (retire && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(retire.RETIRE_USAGE);
   process.exit(0);
 }
+const budget = command === "budget" ? await import("./keeper.js") : undefined;
+if (budget && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(budget.KEEPER_USAGE);
+  process.exit(0);
+}
 if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire", "budget"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || command === "statement" || again ? 4 : 3];
-if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && extra !== undefined) {
+if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && command !== "budget" && extra !== undefined) {
   fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "statement" ? "statement takes one order id" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
 }
 
@@ -202,6 +212,10 @@ if (command === undefined) {
   process.exitCode = await spending
     .runSpending(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
     .catch((error: unknown) => fail(error instanceof spending.SpendingUsageError ? `${error.message}\n\n${spending.SPENDING_USAGE}` : error instanceof Error ? error.message : String(error)));
+} else if (budget) {
+  await budget
+    .runKeeper(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
+    .catch((error: unknown) => fail(error instanceof budget.KeeperUsageError ? `${error.message}\n\n${budget.KEEPER_USAGE}` : error instanceof Error ? error.message : String(error)));
 } else if (statement) {
   const { config, account } = settings();
   process.exitCode = await statement
@@ -223,6 +237,12 @@ if (command === undefined) {
   const funds = await walletFunds(config, account.address).catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
   console.log(walletReport(config, account.address, funds, approveCommand(config, version, process.env)));
   process.exitCode = walletExitCode(config, funds);
+  if (config.shared) {
+    const { sharedLine } = await import("./shared.js");
+    const { line, room } = await sharedLine(config);
+    console.log(line);
+    if (!room) process.exitCode = 1;
+  }
 } else if (command === "open") {
   settings();
   const list = (await deskFor(initWallet(process.env), version).desk.openTasks().catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)))) as OpenTasks;

@@ -136,6 +136,8 @@ export interface Config {
   budget: bigint;
   /** The most the wallet pays per UTC day across restarts, servers and payment chains, when set. */
   daily?: bigint;
+  /** The budget this server draws on together with other agents, and its token for it, when the operator set one. */
+  shared?: { url: string; token: string };
   /** Where the daily limit's spending record is kept. */
   stateDir: string;
   terms: Terms;
@@ -205,14 +207,24 @@ function envUrl(env: Record<string, string | undefined>, name: string, fallback:
   return value;
 }
 
-/** Signed payments travel to the desk, so plain http is allowed only where they never leave the machine. */
-function envDesk(env: Record<string, string | undefined>, fallback: string): string {
-  const desk = envUrl(env, "BRAINCHAIN_DESK_URL", fallback).replace(/\/+$/, "");
-  const { protocol, hostname } = new URL(desk);
+/** Signed payments travel to the desk and a token to the shared budget, so plain http is allowed only where they never leave the machine. */
+function envPrivateUrl(env: Record<string, string | undefined>, name: string, fallback: string): string {
+  const url = envUrl(env, name, fallback).replace(/\/+$/, "");
+  const { protocol, hostname } = new URL(url);
   if (protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(hostname)) {
-    throw new Error("BRAINCHAIN_DESK_URL must be an https URL, or http on localhost or 127.0.0.1.");
+    throw new Error(`${name} must be an https URL, or http on localhost or 127.0.0.1.`);
   }
-  return desk;
+  return url;
+}
+
+/** Either setting alone is a mistake, and paying without the budget would be the wrong way to read it. */
+function envShared(env: Record<string, string | undefined>): Config["shared"] {
+  const url = envString(env, "BRAINCHAIN_SHARED_BUDGET_URL");
+  const token = envString(env, "BRAINCHAIN_SHARED_BUDGET_TOKEN");
+  if (!url && !token) return undefined;
+  if (!url || !token) throw new Error("BRAINCHAIN_SHARED_BUDGET_URL and BRAINCHAIN_SHARED_BUDGET_TOKEN must be set together.");
+  if (!/^bcb_[\w-]{43}$/.test(token)) throw new Error("BRAINCHAIN_SHARED_BUDGET_TOKEN must be a token `brainchain-mcp budget add` printed.");
+  return { url: envPrivateUrl(env, "BRAINCHAIN_SHARED_BUDGET_URL", url), token };
 }
 
 /** Settings only a payment reads: one the server cannot use stops the tools that pay, and the rest go on without it. */
@@ -220,6 +232,8 @@ export const PAYMENT_SETTINGS = [
   "BRAINCHAIN_MAX_PRICE_UNITS",
   "BRAINCHAIN_BUDGET_UNITS",
   "BRAINCHAIN_DAILY_UNITS",
+  "BRAINCHAIN_SHARED_BUDGET_URL",
+  "BRAINCHAIN_SHARED_BUDGET_TOKEN",
   "BRAINCHAIN_MAX_BOND_UNITS",
   "BRAINCHAIN_STATE_DIR",
   "BRAINCHAIN_PAY_TO",
@@ -250,7 +264,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
   const maxBond = envUnits(env, "BRAINCHAIN_MAX_BOND_UNITS", DEFAULT_MAX_BOND);
   if (maxBond < MIN_BOND) throw new Error(`BRAINCHAIN_MAX_BOND_UNITS must be at least ${MIN_BOND} (${formatUnits(MIN_BOND)} USDG), the smallest bond this server places.`);
   const bonds = BONDS[name];
-  const desk = envDesk(env, preset.desk);
+  const desk = envPrivateUrl(env, "BRAINCHAIN_DESK_URL", preset.desk);
   // The preset's payee belongs to the preset's desk, so a desk of one's own must say where it is paid.
   if (payments && new URL(desk).href !== new URL(preset.desk).href && envString(env, "BRAINCHAIN_PAY_TO") === undefined) {
     throw new Error("BRAINCHAIN_DESK_URL names a desk other than the network's own, so set BRAINCHAIN_PAY_TO to the address that desk takes payment at: this server pays no other address.");
@@ -263,6 +277,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
       : undefined;
   const refuses = { task: refused(PRICE.task, "posts"), grade: refused(PRICE.grade, "grades") };
 
+  const shared = envShared(env);
   return {
     name,
     payOn,
@@ -279,6 +294,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
     maxPriceSet: envString(env, "BRAINCHAIN_MAX_PRICE_UNITS") !== undefined,
     budget,
     ...(daily !== undefined ? { daily } : {}),
+    ...(shared ? { shared } : {}),
     stateDir: envDirectory(env, "BRAINCHAIN_STATE_DIR", join(homedir(), ".brainchain")),
     maxBond,
     ...(bonds ? { bonds } : {}),

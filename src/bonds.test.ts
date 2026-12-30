@@ -26,6 +26,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { bondsClosed, createBondChain, createBonds, type BondChain, type BondView, type TaskFacts } from "./bonds.js";
 import { resolveConfig } from "./config.js";
+import { keeper, serveBudget } from "./keeper.js";
 import { createLimits } from "./limits.js";
 import { BOND_LEAD_SEC, bondTerms, DeedStatus, encodeCheckData, proofIndexAbi, shippedAbi, taskBoardAbi, taskOfCheck, TaskStatus } from "./shipped.js";
 
@@ -343,6 +344,29 @@ describe("bond", () => {
     const second = setup(chain, { BRAINCHAIN_DAILY_UNITS: "6000000", BRAINCHAIN_STATE_DIR: stateDir });
     await expect(second.bonds.bond(13n, USDG(2))).rejects.toThrow("A bond of 2 USDG is more than the 1 USDG left in this wallet's daily limit, which counts USDG and USDC together.");
     expect(second.limits.spent()).toBe(0n);
+  });
+
+  it("draws on a budget shared with other agents, named there before anything is sent, and is refused past it", async () => {
+    const kept = keeper(join(await mkdtemp(join(tmpdir(), "brainchain-mcp-")), "shared.json"));
+    await kept.set(USDG(12));
+    const BRAINCHAIN_SHARED_BUDGET_TOKEN = await kept.add("worker");
+    const server = serveBudget(kept, "mainnet");
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const env = { BRAINCHAIN_SHARED_BUDGET_TOKEN, BRAINCHAIN_SHARED_BUDGET_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+    try {
+      const chain = fakeChain({ task: task() });
+      const held = async () => (await kept.get()).entries.map(({ amount, buys, state }) => ({ amount, buys, state }));
+      const bonded = [{ amount: USDG(10), buys: "bond", state: "held" }];
+      chain.approve.mockImplementation(async () => (expect(await held()).toEqual(bonded), TX));
+      const { bonds } = setup(chain, env);
+      await bonds.bond(12n, USDG(10));
+      await expect(bonds.bond(12n, USDG(5))).rejects.toThrow("A bond of 5 USDG is more than what is left in the budget this server shares with other agents. Ask your operator to raise it. Nothing was bonded.");
+      expect(chain.create).toHaveBeenCalledOnce();
+      expect(await held()).toEqual(bonded);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 
   it("keeps a bond that was sent but not confirmed counted against the budget and the daily limit, and says it may be placed", async () => {

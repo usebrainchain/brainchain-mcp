@@ -91,6 +91,19 @@
           "format": "number"
         },
         {
+          "name": "BRAINCHAIN_SHARED_BUDGET_URL",
+          "description": "The address of a budget this agent shares with others, served by `brainchain-mcp budget serve`. Set it with BRAINCHAIN_SHARED_BUDGET_TOKEN; nothing is signed while it cannot be reached.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "BRAINCHAIN_SHARED_BUDGET_TOKEN",
+          "description": "This agent's token for the shared budget, as `brainchain-mcp budget add` printed it.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
           "name": "BRAINCHAIN_STATE_DIR",
           "description": "Folder where the daily total, the budgets and the records of tasks and payments are kept, one file of each per network and wallet. Defaults to ~/.brainchain.",
           "isRequired": false,

@@ -252,6 +252,7 @@ export function createBonds(options: BondsOptions): Bonds {
     if (which === "budget") {
       return `${asked} the ${formatUnits(config.budget - limits.spent())} USDG left in this server's budget. The budget resets when the server restarts; raise BRAINCHAIN_BUDGET_UNITS to allow more per run. Nothing was bonded.`;
     }
+    if (which === "shared budget") return `${asked} what is left in the budget this server shares with other agents. Ask your operator to raise it. Nothing was bonded.`;
     const today = await limits.spentToday();
     const left = today === undefined ? "what is left" : `the ${formatUnits(today < config.daily! ? config.daily! - today : 0n)} USDG left`;
     return `${asked} ${left} in this wallet's daily limit, which counts USDG and USDC together. The limit resets at 00:00 UTC; raise BRAINCHAIN_DAILY_UNITS to allow more. Nothing was bonded.`;
@@ -315,6 +316,7 @@ export function createBonds(options: BondsOptions): Bonds {
       if (eth < gas) throw new Error(`${c.account} holds ${formatEther(eth)} ETH on ${config.bonds!.chain}, under the ${formatEther(gas)} ETH the approval and the bond need. Nothing was bonded.`);
       const terms = bondTerms({ check: config.bonds!.check, proofIndex: config.bonds!.proofIndex!, usdg: config.bonds!.usdg }, { id: task, refundTo, paidThroughDesk: payer !== undefined, deadline: t.deadline }, { address: config.bonds!.brainchain.board, chainId: config.bonds!.brainchain.chainId });
       stop("before anything was sent");
+      await limits.signed(hold, `bond:${task}:${hold.shared}`, "bond");
       if (approves) {
         await c.approve(amount);
         stop("after the approval and before the bond was sent");

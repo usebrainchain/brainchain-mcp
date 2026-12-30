@@ -10,6 +10,7 @@ import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINU
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
 import { stateDirProblem } from "./daily.js";
 import { createLimits, type Hold, type Limits, type Refusal } from "./limits.js";
+import type { Buys } from "./shared.js";
 import { heldBy, NOTE, orderFile, type OpenTask, type OpenTasks, type Order, type Orders } from "./orders.js";
 import { nonceOf, paymentRecord, recordPath, savedPayments, type Paid } from "./record.js";
 import { outcome, PASS_ON, statement, type Moved, type Statement } from "./statement.js";
@@ -19,6 +20,7 @@ const BUDGET_REASON = "budget";
 const CANCELLED = "cancelled";
 const DAILY_REASON = "daily limit";
 const NAMED_REASON = "named budget";
+const SHARED_REASON = "shared budget";
 /** A result longer than this is cut, with a link to the rest. */
 export const RESULT_LIMIT = 20_000;
 /** The token calls this server makes, for Permit2's allowance on a payment and the registry's on a bond. */
@@ -30,6 +32,11 @@ export const erc20 = parseAbi([
 
 /** What a refused budget or daily limit tells a person who posts. */
 async function limitReached(config: Config, limits: Limits, which: Refusal): Promise<string> {
+  if (which === "shared budget") {
+    const now = await limits.shared!.read().catch(() => undefined);
+    const stands = now ? `: ${formatUnits(now.left)} is left of ${formatUnits(now.limit)}, with ${formatUnits(now.spent)} spent and ${formatUnits(now.held)} held for payments that have not settled` : "";
+    return `The budget this server shares with other agents has no room left for this payment${stands}. Wait for a refund to come back, or ask your operator to raise it. Nothing was charged.`;
+  }
   if (which === "named budget") return `The named budget has no room left for this payment. Read it with ${BUDGET_NAME}. Nothing was charged.`;
   if (which === "budget") {
     return `This server has already signed payments for ${formatUnits(limits.spent())} of its ${formatUnits(config.budget)} ${config.token} budget. The budget resets when the server restarts; raise BRAINCHAIN_BUDGET_UNITS to allow more per run. Nothing was charged.`;
@@ -271,6 +278,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const message = firstLine(error);
     if (message.includes(`Payment creation aborted: ${BUDGET_REASON}`)) return await limitReached(config, limits, "budget");
     if (message.includes(`Payment creation aborted: ${DAILY_REASON}`)) return await limitReached(config, limits, "daily limit");
+    if (message.includes(`Payment creation aborted: ${SHARED_REASON}`)) return await limitReached(config, limits, "shared budget");
     if (message.includes(`Payment creation aborted: ${NAMED_REASON}`)) return await limitReached(config, limits, "named budget");
     // A sitting is signed for the price read a moment before, and for nothing else.
     if (kind === "exam" && /rejected by spendControls/.test(message)) {
@@ -411,7 +419,11 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const total = each * BigInt(count);
     const costs = count === 1 ? "The answer still to post costs" : `The ${count} answers to post cost`;
     const cost = `${costs} ${formatUnits(total)} ${config.token}`;
-    const over = await limits.refuses(total);
+    let over = await limits.refuses(total);
+    if (over === "shared budget") {
+      await settleShared(5_000);
+      over = await limits.refuses(total);
+    }
     if (over) throw new PaymentRefused(`${cost}, more than this server may still spend, so none was posted. ${await limitReached(config, limits, over)}`);
     if (funds && funds.balance < total) {
       throw new PaymentRefused(`${cost}, and the paying wallet holds ${formatUnits(funds.balance)} on ${config.chain}, so none was posted. Nothing was charged. Send at least ${formatUnits(total - funds.balance)} ${config.token} to ${account().address} on ${config.chain}, or ask for fewer answers.`);
@@ -453,6 +465,35 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       if (!settled && found.state === "returned") why.set(entry.id, shortRefund(found.refundTx));
     });
     return why;
+  }
+
+  /** Tells the shared budget what this agent's held payments came to, or one of them; whatever cannot be read stays held. */
+  async function settleShared(waitMs: number, order?: string): Promise<void> {
+    const { shared } = limits;
+    if (!shared) return;
+    const signal = AbortSignal.timeout(waitMs);
+    const { holds } = await shared.read();
+    await sixAtOnce(
+      holds.filter((hold) => hold.order !== undefined && (order === undefined || hold.order === order.toLowerCase())),
+      async (hold) => {
+        const entry: Entry = { ...hold, state: "held" };
+        const found = hold.buys === "task" ? (await look(entry, signal)).found : await otherOutcome(entry, hold.buys, signal).catch(() => undefined);
+        if (typeof found === "object") await shared.settle(hold.id, found).catch(() => undefined);
+      },
+    );
+  }
+
+  /** What a held grade or sitting came to; undefined while it is not known, and always for a bond. */
+  async function otherOutcome(entry: Entry, buys: Buys | undefined, signal: AbortSignal): Promise<Outcome | undefined> {
+    if ((buys !== "grade" && buys !== "exam") || entry.desk !== config.desk) return undefined;
+    const response = await fetchImpl(buys === "grade" ? `${gradesEndpoint}/${entry.order}` : `${config.desk}/exams/${entry.order}`, { signal });
+    const view = await until(signal, jsonObject(response));
+    // A sitting the desk cannot find may still be paid for, so only a grade's payment is taken as lapsed.
+    if (buys === "grade" && response.status === 404 && view && Date.now() - entry.at >= REPOST_AFTER_MINUTES * 60_000) return { state: "uncharged" };
+    if (!response.ok || typeof view?.state !== "string") return undefined;
+    if (view.state === (buys === "grade" ? "failed" : "unpaid")) return { state: "uncharged" };
+    if (buys === "grade" ? view.state === "graded" : !beforeOpening(view)) return { state: "spent" };
+    return undefined;
   }
 
   const shortRefund = (tx: string) => `The desk says ${tx} refunded it, and that transaction did not return the full amount to this wallet for this order.`;
@@ -509,11 +550,25 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
 
   async function budget(name?: string, limit?: bigint): Promise<unknown> {
     const budgets = limits.budgets();
-    if (name === undefined) return { budgets: (await budgets.all()).map(totals) };
+    if (name === undefined) {
+      const shared = await sharedTotals();
+      return { budgets: (await budgets.all()).map(totals), ...(shared ? { shared } : {}) };
+    }
     if (limit !== undefined) await budgets.set(name, limit);
     const why = await settleBudget(name);
     const now = await budgets.get(name);
     return { ...totals(now), tasks: now.entries.map((entry) => stand(entry, why.get(entry.id))) };
+  }
+
+  async function sharedTotals(): Promise<Record<string, string> | undefined> {
+    if (!limits.shared) return undefined;
+    try {
+      await settleShared(15_000);
+      const { limit, spent, held, returned, left } = await limits.shared.read();
+      return Object.fromEntries(Object.entries({ limit, spent, held, returned, left }).map(([name, amount]) => [name, formatUnits(amount)]));
+    } catch (error) {
+      return { error: `${sentence(firstLine(error))} No payment is signed until it answers.` };
+    }
   }
 
   /** Written before the payment is sent. A folder that cannot be written does not stop the payment: the order is then known only to this process. */
@@ -645,7 +700,12 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // the first await, so no other call can pass the check in between.
     client.onBeforePaymentCreation(async ({ selectedRequirements }) => {
       if (cancel?.aborted) return { abort: true, reason: CANCELLED };
-      const taken = await limits.take(BigInt(selectedRequirements.amount), budget);
+      const take = () => limits.take(BigInt(selectedRequirements.amount), budget);
+      let taken = await take();
+      if (taken === "shared budget") {
+        await settleShared(5_000);
+        taken = await take();
+      }
       if (typeof taken === "string") return { abort: true, reason: taken };
       if (cancel?.aborted) {
         await limits.give(taken).catch(() => undefined);
@@ -656,7 +716,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     });
     client.onAfterPaymentCreation(async ({ paymentPayload }) => {
       // On disk before it is sent, so a payment that outlives this process can still be looked up. A throw here stops the payment.
-      if (payment.hold?.share) await limits.budgets().signed(payment.hold.share, orderIdOf(paymentPayload));
+      if (payment.hold) await limits.signed(payment.hold, orderIdOf(paymentPayload), payment.buys.kind);
       await signed?.(orderIdOf(paymentPayload), payment.hold?.amount ?? 0n);
       // A payment that could not be written down still goes ahead, and `spending` lists it as not on record.
       const paid = { ...payment.buys, id: orderIdOf(paymentPayload), amount: String(payment.hold?.amount ?? 0n), at: Date.now(), network: config.network, nonce: nonceOf(paymentPayload) };
@@ -1217,6 +1277,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // An unreadable 2xx comes from a proxy or a dropped connection; ask again.
     if (!view) return { order, error: "The desk's reply could not be read.", done: false, next: "Read the order again shortly.", retryAfterSeconds: 30 };
     if (view.state === "failed") await release("task", order);
+    // The other agents get a refund's room back as soon as this one reads it.
+    if (["paid-out", "refunded"].includes(String(view.state))) await settleShared(5_000, order).catch(() => undefined);
     // Results are served by the desk itself; anything else is left as a link.
     if (typeof view.result === "string" && view.result.startsWith(`${config.desk}/records/`)) {
       try {
@@ -1323,6 +1385,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`);
     if (!view) return { grade: id, error: "The desk's reply could not be read.", done: false, next: "Read the grade again shortly.", retryAfterSeconds: 30 };
     if (view.state === "failed") await release("grade", id);
+    if (view.state === "graded") await settleShared(5_000, id).catch(() => undefined);
     return { ...view, ...gradeGuidance(view) };
   }
 

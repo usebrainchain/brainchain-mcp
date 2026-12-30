@@ -65,9 +65,9 @@ export interface Budgets {
   all(): Promise<Budget[]>;
 }
 
-const sum = (entries: Entry[], state: Entry["state"]) => entries.reduce((total, entry) => (entry.state === state ? total + entry.amount : total), 0n);
+export const sum = (entries: Entry[], state: Entry["state"]) => entries.reduce((total, entry) => (entry.state === state ? total + entry.amount : total), 0n);
 
-export function leftIn({ limit, entries }: Budget): bigint {
+export function leftIn({ limit, entries }: Pick<Budget, "limit" | "entries">): bigint {
   const counted = sum(entries, "held") + sum(entries, "spent");
   return counted < limit ? limit - counted : 0n;
 }
@@ -83,11 +83,18 @@ export function totals(budget: Budget): Record<string, string> {
   };
 }
 
+function units(value: unknown): bigint {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) throw new Error("not an amount");
+  return BigInt(value);
+}
+
+/** An entry as it was saved, with its amount a string; throws when it is not one. */
+export function readEntry<T extends Entry>(entry: T): T {
+  if (!["held", "spent", "returned"].includes(entry.state) || typeof entry.id !== "string" || !Number.isFinite(entry.at)) throw new Error("not an entry");
+  return { ...entry, amount: units(entry.amount) };
+}
+
 function parse(raw: string): Budget[] | undefined {
-  const units = (value: unknown) => {
-    if (typeof value !== "string" || !/^\d+$/.test(value)) throw new Error("not an amount");
-    return BigInt(value);
-  };
   try {
     const { budgets } = JSON.parse(raw) as { budgets: Budget[] };
     return budgets.map(({ name, limit, entries }) => {
@@ -95,10 +102,7 @@ function parse(raw: string): Budget[] | undefined {
       return {
         name,
         limit: units(limit),
-        entries: entries.map((entry) => {
-          if (!["held", "spent", "returned"].includes(entry.state) || typeof entry.id !== "string" || !Number.isFinite(entry.at)) throw new Error("not an entry");
-          return { ...entry, amount: units(entry.amount) };
-        }),
+        entries: entries.map(readEntry),
       };
     });
   } catch {
@@ -182,7 +186,7 @@ export function budgetTool(lead = ""): Tool {
       lead +
       "Set one budget for a piece of work and post several tasks under it: pass its name as `budget` to brainchain_post_task or brainchain_post_lean_proof. With `name` and `limit` this creates the budget or changes its limit; with `name` alone it reads it; with neither it lists every budget as last recorded. " +
       "A payment is held against the budget from before it is signed until its order settles. It then counts as spent if the model was paid, or goes back to the budget once the refund is confirmed on the payment chain. A post that does not fit in what is left is refused before anything is signed. " +
-      "Returns `limit`, `spent`, `held`, `returned` and `left`, and for one budget each task's order and where its money stands. The record is kept on this machine and survives a restart. " +
+      "Returns `limit`, `spent`, `held`, `returned` and `left`, and for one budget each task's order and where its money stands. The record is kept on this machine and survives a restart. When this server's operator has it draw on one budget with other agents, the list also gives that budget's totals as `shared`; every payment draws on it, and no tool changes it. " +
       "A budget only narrows what this server may spend: its limit per task, its budget per run and its daily limit still apply, and a refund does not raise those. This tool pays nothing.",
     inputSchema: {
       type: "object",
