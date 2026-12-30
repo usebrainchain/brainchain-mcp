@@ -49,6 +49,10 @@ Usage:
   brainchain-mcp open            List every task the wallet has paid for from this machine that has not settled, with the
                                  amount held, the deadline and what can still be done about it. Pays nothing. Exits 0
                                  when every task was read, and 2 when one could not be or the record is incomplete.
+  brainchain-mcp retire          Before you retire an agent's wallet: what it could still spend on Base and Robinhood Chain,
+                                 which tasks are open, and what to do about each, in order. Moves nothing. Exits 0 when
+                                 nothing is left, 1 when something is, and 2 when something could not be read.
+                                 See brainchain-mcp retire --help.
   brainchain-mcp statement [<order>]
                                  Print how a task the wallet paid for ended, what was paid or refunded, and each payment's
                                  full reference. Without an order, list the tasks on record here with their order ids.
@@ -76,7 +80,7 @@ Environment:
                               Needed to post tasks, grade work, bond, sit the exam and approve; reading orders works without it.
   BRAINCHAIN_PAYER_KEY_FILE   A file holding that key instead. Absolute or starting with ~/. On macOS and Linux it must be
                               readable only by your account (chmod 600); Windows is not checked, so keep it in your own user folder.
-                              With neither set, wallet, open, statement, approve and solve use the wallet init made.
+                              With neither set, wallet, open, retire, statement, approve and solve use the wallet init made.
   BRAINCHAIN_NETWORK          mainnet (default) or testnet.
   BRAINCHAIN_PAY_ON           base (default) pays in USDC on Base (Base Sepolia on testnet);
                               robinhood pays in USDG on Robinhood Chain.
@@ -147,11 +151,16 @@ if (statement && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(statement.STATEMENT_USAGE);
   process.exit(0);
 }
+const retire = command === "retire" ? await import("./retire.js") : undefined;
+if (retire && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(retire.RETIRE_USAGE);
+  process.exit(0);
+}
 if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || command === "statement" || again ? 4 : 3];
 if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && extra !== undefined) {
@@ -197,6 +206,11 @@ if (command === undefined) {
   const { config, account } = settings();
   process.exitCode = await statement
     .runStatement(process.argv[3], { path: recordPath(config, account.address), read: (order) => deskFor(initWallet(process.env), version).desk.get(order), log: (line) => console.log(line) })
+    .catch((error: unknown) => (console.error(error instanceof Error ? error.message : String(error)), 2));
+} else if (retire) {
+  settings();
+  process.exitCode = await retire
+    .runRetire(initWallet(process.env), { version, log: (line) => console.log(line) })
     .catch((error: unknown) => (console.error(error instanceof Error ? error.message : String(error)), 2));
 } else if (command === "login") {
   process.exitCode = await runLogin(process.env, version, { again }).catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));

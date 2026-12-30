@@ -148,13 +148,18 @@ export function match(payments: readonly Payment[], records: readonly Paid[]): [
   });
 }
 
-/** The settings of each chain a wallet can pay on. An override names one chain's own, so it stays with the chain the server pays on. */
-function chains(env: Env): Config[] {
-  const main = resolveConfig(env);
-  const other = main.payOn === "base" ? "robinhood" : "base";
+/** The environment for each chain a wallet can pay on, the server's own first. An override names one chain's own, so it stays with the chain the server pays on. */
+export function bothChains(env: Env): [Env, Env] {
+  const other = resolveConfig(env).payOn === "base" ? "robinhood" : "base";
   const rest = Object.fromEntries(Object.entries(env).filter(([name]) => !OVERRIDES.includes(name)));
-  const configs = [main, resolveConfig({ ...rest, BRAINCHAIN_PAY_ON: other })];
-  return configs.map((config) => ({ ...config, rpc: config === main && env.BRAINCHAIN_PAYMENT_RPC?.trim() ? config.rpc : (LOGS_RPC[config.network] ?? config.rpc) }));
+  return [env, { ...rest, BRAINCHAIN_PAY_ON: other }];
+}
+
+function chains(env: Env): Config[] {
+  return bothChains(env).map((one) => {
+    const config = resolveConfig(one);
+    return { ...config, rpc: one.BRAINCHAIN_PAYMENT_RPC?.trim() ? config.rpc : (LOGS_RPC[config.network] ?? config.rpc) };
+  });
 }
 
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;

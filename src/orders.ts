@@ -120,15 +120,17 @@ export function heldBy(orders: Order[]): Record<string, string> {
   return Object.fromEntries([...held].map(([token, amount]) => [token, formatUnits(amount)]));
 }
 
+export function taskLines(task: OpenTask): string[] {
+  const deadline = task.deadline ? `, ${task.deadline.step} by ${task.deadline.by}` : "";
+  return [printable(task.title), `  ${task.order}`, `  ${task.amount} ${task.token} on ${task.chain}, posted ${task.postedAt}. ${task.status ?? task.state}${deadline}.`, `  ${printable(task.next)}`];
+}
+
 /** What `brainchain-mcp open` prints. */
 export function openReport({ wallet, open, held, tasks, problem, note }: OpenTasks): string {
   const total = Object.entries(held).map(([token, amount]) => `${amount} ${token}`).join(" and ");
   const lines = [open === 0 ? `${wallet} has no open tasks on record here.` : `${wallet} has ${open} open ${open === 1 ? "task" : "tasks"}, worth ${total}.`];
   if (problem) lines.push(`The list may be incomplete. ${problem}`);
-  for (const task of tasks) {
-    const deadline = task.deadline ? `, ${task.deadline.step} by ${task.deadline.by}` : "";
-    lines.push("", `${printable(task.title)}`, `  ${task.order}`, `  ${task.amount} ${task.token} on ${task.chain}, posted ${task.postedAt}. ${task.status ?? task.state}${deadline}.`, `  ${printable(task.next)}`);
-  }
+  for (const task of tasks) lines.push("", ...taskLines(task));
   return [...lines, "", note].join("\n");
 }
 
