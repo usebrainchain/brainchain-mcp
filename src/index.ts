@@ -11,6 +11,7 @@ import { initWallet, runInit } from "./init.js";
 import { runLogin } from "./login.js";
 import { openReport, type OpenTasks } from "./orders.js";
 import { erc20 } from "./payments.js";
+import { recordPath } from "./record.js";
 import { approvalFailure, approvalUnconfirmed, approveCommand, chainClients, createServer, deskFor, pastedKey, payerAccount, PERMIT2, terminalHint, walletExitCode, walletFunds, walletReport } from "./server.js";
 
 const { version } = createRequire(import.meta.url)("../package.json") as { version: string };
@@ -48,6 +49,10 @@ Usage:
   brainchain-mcp open            List every task the wallet has paid for from this machine that has not settled, with the
                                  amount held, the deadline and what can still be done about it. Pays nothing. Exits 0
                                  when every task was read, and 2 when one could not be or the record is incomplete.
+  brainchain-mcp statement [<order>]
+                                 Print how a task the wallet paid for ended, what was paid or refunded, and each payment's
+                                 full reference. Without an order, list the tasks on record here with their order ids.
+                                 Pays nothing. See brainchain-mcp statement --help.
   brainchain-mcp spending [<wallet>] [--days <n>]
                                  Compare every payment the wallet made to BrainChain on Base and Robinhood Chain with the
                                  payments the agent on this machine recorded, and list any it left out. Pays nothing and,
@@ -71,7 +76,7 @@ Environment:
                               Needed to post tasks, grade work, bond, sit the exam and approve; reading orders works without it.
   BRAINCHAIN_PAYER_KEY_FILE   A file holding that key instead. Absolute or starting with ~/. On macOS and Linux it must be
                               readable only by your account (chmod 600); Windows is not checked, so keep it in your own user folder.
-                              With neither set, wallet, open, approve and solve use the wallet init made.
+                              With neither set, wallet, open, statement, approve and solve use the wallet init made.
   BRAINCHAIN_NETWORK          mainnet (default) or testnet.
   BRAINCHAIN_PAY_ON           base (default) pays in USDC on Base (Base Sepolia on testnet);
                               robinhood pays in USDG on Robinhood Chain.
@@ -102,9 +107,10 @@ function fail(message: string): never {
   process.exit(1);
 }
 
-const pasted = pastedKey(process.argv.slice(2));
-if (pasted) fail(pasted);
 const command = process.argv[2];
+// `statement` takes an order id, which looks like a key, and checks it against the record itself.
+const pasted = pastedKey(process.argv.slice(command === "statement" ? 4 : 2));
+if (pasted) fail(pasted);
 const HELP = ["--help", "-h", "help"];
 if ((command !== undefined && HELP.includes(command)) || (["approve", "wallet", "open", "init", "login"].includes(command ?? "") && HELP.includes(process.argv[3] ?? ""))) {
   console.log(USAGE);
@@ -136,15 +142,20 @@ if (spending && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(spending.SPENDING_USAGE);
   process.exit(0);
 }
+const statement = command === "statement" ? await import("./statement.js") : undefined;
+if (statement && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(statement.STATEMENT_USAGE);
+  process.exit(0);
+}
 if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
-const extra = process.argv[command === "approve" || again ? 4 : 3];
+const extra = process.argv[command === "approve" || command === "statement" || again ? 4 : 3];
 if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && extra !== undefined) {
-  fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
+  fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "statement" ? "statement takes one order id" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
 }
 
 if (command === undefined) {
@@ -182,6 +193,11 @@ if (command === undefined) {
   process.exitCode = await spending
     .runSpending(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
     .catch((error: unknown) => fail(error instanceof spending.SpendingUsageError ? `${error.message}\n\n${spending.SPENDING_USAGE}` : error instanceof Error ? error.message : String(error)));
+} else if (statement) {
+  const { config, account } = settings();
+  process.exitCode = await statement
+    .runStatement(process.argv[3], { path: recordPath(config, account.address), read: (order) => deskFor(initWallet(process.env), version).desk.get(order), log: (line) => console.log(line) })
+    .catch((error: unknown) => (console.error(error instanceof Error ? error.message : String(error)), 2));
 } else if (command === "login") {
   process.exitCode = await runLogin(process.env, version, { again }).catch((error: unknown) => fail(error instanceof Error ? error.message : String(error)));
 } else if (command === "init") {

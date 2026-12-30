@@ -11,7 +11,8 @@ import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMess
 import { stateDirProblem } from "./daily.js";
 import { createLimits, type Hold, type Limits, type Refusal } from "./limits.js";
 import { heldBy, NOTE, orderFile, type OpenTask, type OpenTasks, type Order, type Orders } from "./orders.js";
-import { nonceOf, paymentRecord, type Paid } from "./record.js";
+import { nonceOf, paymentRecord, recordPath, savedPayments, type Paid } from "./record.js";
+import { outcome, PASS_ON, statement, type Moved, type Statement } from "./statement.js";
 import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
 
 const BUDGET_REASON = "budget";
@@ -93,6 +94,8 @@ export interface DeskOptions {
   funds?: () => Promise<Funds>;
   /** All that a transaction on the payment chain moved to the paying wallet in the payment token; 0 when it reverted, and it throws when it cannot be read. */
   refunded?: (tx: `0x${string}`) => Promise<bigint>;
+  /** All that a transaction on the payment chain moved from the paying wallet to the desk, read as `refunded` is. */
+  charged?: (tx: `0x${string}`) => Promise<bigint>;
   postTimeoutMs?: number;
   /** How long a paid sitting the desk has not opened yet waits before the same request is sent again. */
   askAgainMs?: number;
@@ -125,6 +128,12 @@ const CHAINS = new Map([
   ["8453", "Base"],
   ["46630", "Robinhood Chain testnet"],
   ["84532", "Base Sepolia"],
+]);
+const TOKENS = new Map([
+  ["eip155:4663", "USDG"],
+  ["eip155:8453", "USDC"],
+  ["eip155:46630", "test USDG"],
+  ["eip155:84532", "test USDC"],
 ]);
 const SOLANA = new Map([
   ["5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", "Solana"],
@@ -1223,7 +1232,33 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
         view.resultError = `The result could not be fetched (${firstLine(error)}); it is at ${view.result}.`;
       }
     }
-    return { ...view, ...guidance(view, config) };
+    const told = guidance(view, config);
+    const report = await stated(order, view);
+    return { ...view, ...told, ...(report ? { ...report, next: `${told.next} ${PASS_ON}` } : {}) };
+  }
+
+  /** The owner's statement of an order that has an outcome, with each payment looked up on the chain this server pays on. */
+  async function stated(order: string, view: Record<string, unknown>): Promise<Statement | undefined> {
+    if (!outcome(view, config.terms.finalAfter)) return undefined;
+    const wallet = account().address;
+    const saved = await savedPayments(recordPath(config, wallet)).catch(() => undefined);
+    const mine = saved?.payments.find(({ kind, id }) => kind === "task" && id.toLowerCase() === order.toLowerCase());
+    const network = typeof view.network === "string" ? view.network : (mine?.network ?? config.network);
+    const here = network === config.network;
+    const { chain } = here ? config : paidOn(network);
+    // Kept short: with the reads before it, the reply has to reach a client that gives up after 60 seconds.
+    const signal = AbortSignal.timeout(8_000);
+    const moved = async (tx: unknown, read: DeskOptions["charged"]): Promise<Moved | undefined> => {
+      if (typeof tx !== "string") return undefined;
+      if (!here) return { unread: `This server looks payments up on ${config.chain} only.` };
+      if (!read || !/^0x[0-9a-fA-F]{64}$/.test(tx)) return { unread: "This server cannot look it up." };
+      return until(signal, read(tx as `0x${string}`)).then(
+        (units) => ({ units }),
+        (error: unknown) => ({ unread: `It could not be read: ${brief(error)}` }),
+      );
+    };
+    const [paid, refunded] = await Promise.all([moved(view.paymentTx, options.charged), moved(view.refundTx, options.refunded)]);
+    return statement(view, { order, wallet, chain, token: here ? config.token : (TOKENS.get(network) ?? "units of its token"), ...(mine ? { saved: mine } : {}), ...(paid ? { paid } : {}), ...(refunded ? { refunded } : {}) }, config);
   }
 
   /** Has an order's notices sent to `url`, or stopped when it is empty. The desk keeps the last address, so sending one again changes nothing. */

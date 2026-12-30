@@ -13,6 +13,7 @@ import { describe, expect, it, vi } from "vitest";
 import { REPOST_AFTER_MINUTES, resolveConfig } from "./config.js";
 import { createLimits } from "./limits.js";
 import { BODY_LIMIT, canonicalStringify, createDesk, guidance, orderIdOf, paidOn, READ_SECONDS, readMessage } from "./payments.js";
+import { PASS_ON } from "./statement.js";
 import { callTool, checkBrief, POST_TASK_NAME, type Desk } from "./tools.js";
 
 // Anvil's second default account: a public test key that holds nothing anywhere.
@@ -598,7 +599,7 @@ describe("posting the same task again", () => {
     expect([seen.length, d.spent(), await ledger()]).toEqual([1, 1_000_000n, "1000000"]);
 
     state = "failed";
-    expect(await d.get(first.order)).toMatchObject({ done: true, next: "The payment did not settle: nothing was charged and no task was posted. You can post the task again." });
+    expect(await d.get(first.order)).toMatchObject({ done: true, next: `The payment did not settle: nothing was charged and no task was posted. You can post the task again. ${PASS_ON}` });
     expect([d.spent(), await ledger()]).toEqual([0n, "0"]);
     // Reading it twice gives the amount back once.
     await d.get(first.order);

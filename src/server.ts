@@ -75,6 +75,7 @@ export const INSTRUCTIONS =
   `Post a task with ${POST_TASK_NAME}, then read it with ${GET_TASK_NAME} and the order id it returns, waiting retryAfterSeconds between reads until done is true. ` +
   `If a post returns possiblyCharged, do not post the task again: read the order instead. ` +
   `A rejected task stays not done until its refund is sent, which can take hours: say so as soon as next does, then read the order once more after retryAfterSeconds. ` +
+  `When a reply has a statement, give it to your owner exactly as it is, since its payment references are easy to get wrong by hand. ` +
   `Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when state reads refund-failed and next says who to write to; pass that on. ` +
   `When a mistake would be expensive, set answers to 2 or 3 on ${POST_TASK_NAME}: it posts the brief as that many tasks, each at its full price. Read each order, then put the answers side by side with ${COMPARE_NAME}. ` +
   `To see how past tasks of the same kind ended before you post one, send the draft to ${SIMILAR_NAME}: it is free, and the draft stays on this machine. ` +
@@ -196,13 +197,20 @@ export async function walletFunds(config: Config, address: `0x${string}`): Promi
 
 const TRANSFER = parseAbi(["event Transfer(address indexed from, address indexed to, uint256 value)"]);
 
+/** The payment token's transfers in one transaction; none when it reverted. */
+async function transfersIn(config: Config, tx: `0x${string}`) {
+  const { status, logs } = await chainClients(config).reader.getTransactionReceipt({ hash: tx });
+  return status === "success" ? parseEventLogs({ abi: TRANSFER, logs }).filter((log) => isAddressEqual(log.address, config.asset)) : [];
+}
+
 /** All that one transaction moved to the wallet from anyone else in the payment token; 0 when it reverted. */
 export async function receivedIn(config: Config, address: `0x${string}`, tx: `0x${string}`): Promise<bigint> {
-  const { status, logs } = await chainClients(config).reader.getTransactionReceipt({ hash: tx });
-  if (status !== "success") return 0n;
-  return parseEventLogs({ abi: TRANSFER, logs })
-    .filter((log) => isAddressEqual(log.address, config.asset) && isAddressEqual(log.args.to, address) && !isAddressEqual(log.args.from, address))
-    .reduce((total, log) => total + log.args.value, 0n);
+  return (await transfersIn(config, tx)).filter(({ args }) => isAddressEqual(args.to, address) && !isAddressEqual(args.from, address)).reduce((total, { args }) => total + args.value, 0n);
+}
+
+/** All that one transaction moved from the wallet to the desk in the payment token; 0 when it reverted. */
+export async function chargedIn(config: Config, address: `0x${string}`, tx: `0x${string}`): Promise<bigint> {
+  return (await transfersIn(config, tx)).filter(({ args }) => isAddressEqual(args.from, address) && isAddressEqual(args.to, config.payTo)).reduce((total, { args }) => total + args.value, 0n);
 }
 
 /** What a post needs the wallet to hold and Permit2 to spend: the desk's price, or under a raised ceiling the ceiling, since the price may have risen with it. */
@@ -377,6 +385,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     limits,
     funds: async () => walletFunds(config, payer().address),
     refunded: (tx) => receivedIn(config, payer().address, tx),
+    charged: (tx) => chargedIn(config, payer().address, tx),
   });
   // What the descriptions promise for a setting that cannot be used: a tool the setting stops answers with it
   // and touches nothing else. A setting only payments read stops the tools that pay, and so does a refused
