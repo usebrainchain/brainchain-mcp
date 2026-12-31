@@ -24,6 +24,7 @@ import { CHECK_NOTICE_NAME, CHECK_NOTICE_TOOL, checkNotice, MAX_NOTICE_BODY, MAX
 import { OPEN_NAME, openTasksTool } from "./orders.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL, traceOutcomes, traceQuery } from "./outcomes.js";
 import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
+import { partsInput, refuseMissing, withParts } from "./parts.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
 import { MIN_BOND, MISSED_TO } from "./shipped.js";
@@ -159,6 +160,9 @@ const POST_TASK_INPUT: Tool["inputSchema"] = {
       enum: [0, 1],
       description: "Leave this out: the tool sets the pass level itself. A brief copied with it is accepted only when it names that level, 1 with three levels and 0 with two.",
     },
+    parts: partsInput(
+      "Optional: the name of every part the result must have, such as [\"Checklist\", \"Sign-off note\"]. The list is written into the brief, and once the work is delivered " + `${GET_TASK_NAME} says which parts arrived and which are missing. A missing part does not decide the grade by itself: say in the levels what it costs.`,
+    ),
     answers: {
       type: "integer",
       minimum: 1,
@@ -283,6 +287,7 @@ const GRADE_INPUT: Tool["inputSchema"] = {
       description: "Optional: two to five quality levels of your own, best first. Without them BrainChain uses three general levels.",
     },
     pass: { type: "integer", minimum: 0, maximum: 3, description: "Optional, with levels: the index of the lowest level that passes, 0 being the best. The last level never passes." },
+    parts: partsInput("Optional: the name of every part the result must have. The result is checked for them on this machine first, and when one is missing you are told which, nothing is sent and nothing is charged."),
   },
   required: ["brief", "result"],
   additionalProperties: false,
@@ -337,6 +342,7 @@ export function getTaskTool(invalid?: string): Tool {
       "BrainChain answers an order only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
       `A result over ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units (${UNITS}) is cut there, ending with a link to the full text. ` +
       "Call again after `retryAfterSeconds` until `done` is true. `next` says what the order's state means and what to do. A rejected task stays not done until the refund is sent, when the dispute window closes. Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when `state` reads `refund-failed` and `next` says who to write to. " +
+      "For a brief that lists its parts, `task.parts` names those that arrived and those that are missing. BrainChain's service reads them when the work is delivered, ahead of the grade; where it does not yet, this server reads them from the accepted work. " +
       "Once there is an outcome, `statement` is a finished report for your owner: what was asked, how it ended, what was paid or refunded and each payment's full reference, looked up on the payment chain. Pass it on exactly as it is.",
     inputSchema: {
       type: "object",
@@ -793,7 +799,9 @@ function answerCount(value: unknown): number {
 export function checkBrief(input: Record<string, unknown>): TaskRequest {
   const title = text("title", input.title, 120);
   if (/[\n\r\u2028\u2029]/.test(title)) throw new Error("title must be one line.");
-  const brief = text("brief", input.brief, 32_000);
+  const given = text("brief", input.brief, 32_000);
+  const brief = withParts(given, input.parts);
+  if (brief.length > 32_000) throw new Error(`brief is ${count(brief.length)} UTF-16 units with its list of parts; the limit is 32,000.`);
   const { levels } = input;
   if (levels === undefined) throw new Error("levels is required.");
   if (!Array.isArray(levels)) throw new Error(`levels must be an array of strings, not ${typeName(levels)}.`);
@@ -817,7 +825,9 @@ export function checkBrief(input: Record<string, unknown>): TaskRequest {
 /** A grade request as the tool takes it: its own fields and nothing else, within the desk's limits. */
 export function gradeInput(input: Record<string, unknown>): GradeRequest {
   refuseUnknownFields(input, GRADE_INPUT);
-  return checkGrade(input);
+  const request = checkGrade(input);
+  if (input.parts !== undefined) refuseMissing(input.parts, request.result);
+  return request;
 }
 
 /** The desk's limits on a grade request, checked before anything is signed. */

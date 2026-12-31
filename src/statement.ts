@@ -2,6 +2,7 @@
 // agent has nothing to retype. The tool's `statement` and `brainchain-mcp statement` are the same text.
 import { formatUnits, type Config } from "./config.js";
 import { printable } from "./orders.js";
+import { partsLine } from "./parts.js";
 import { savedPayments, type Paid } from "./record.js";
 
 export const STATEMENT_USAGE = `Usage: brainchain-mcp statement [<order>]
@@ -85,9 +86,11 @@ export function statement(view: Record<string, unknown>, facts: Facts, { name, t
   };
   const taskId = word(view.taskId);
   const board = word(view.board);
+  const parts = partsLine(view);
   const lines = [
     `Task: ${word(saved?.title) ?? "its title is not on this machine's record"}`,
     `Outcome: ${ended}`,
+    ...(parts ? [parts] : []),
     ...(view.state === "failed"
       ? ["Paid: nothing"]
       : [`Paid: ${charged === undefined ? "the amount is not known here" : money(charged)} on ${chain}, from ${wallet}`, ...reference("Payment", view.paymentTx, paid, "from this wallet to BrainChain")]),

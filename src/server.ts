@@ -77,6 +77,7 @@ export const INSTRUCTIONS =
   `A rejected task stays not done until its refund is sent, which can take hours: say so as soon as next does, then read the order once more after retryAfterSeconds. ` +
   `When a reply has a statement, give it to your owner exactly as it is, since its payment references are easy to get wrong by hand. ` +
   `Two things end it without a refund transaction: a ruling that pays the model, and a refund the desk gives up sending, when state reads refund-failed and next says who to write to; pass that on. ` +
+  `When a result must have several parts, name each one in parts on ${POST_TASK_NAME}: the order then says which arrived and which are missing. ` +
   `When a mistake would be expensive, set answers to 2 or 3 on ${POST_TASK_NAME}: it posts the brief as that many tasks, each at its full price. Read each order, then put the answers side by side with ${COMPARE_NAME}. ` +
   `To see how past tasks of the same kind ended before you post one, send the draft to ${SIMILAR_NAME}: it is free, and the draft stays on this machine. ` +
   `When a piece of work takes several tasks, set one limit over all of them with ${BUDGET_NAME} and pass its name as budget on each post. ` +

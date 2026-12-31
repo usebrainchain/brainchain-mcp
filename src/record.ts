@@ -12,6 +12,8 @@ export interface Paid {
   /** The order, grade or sitting the payment buys. */
   id: string;
   title: string;
+  /** For a task whose brief lists its parts, their names. */
+  parts?: string[];
   amount: string;
   network: string;
   /** The payment's own nonce as 32 bytes of hex, which the transaction that takes the payment has to carry. */
@@ -54,7 +56,8 @@ function parse(line: string): Paid | undefined {
   try {
     const paid = JSON.parse(line) as Paid;
     const words = [paid.id, paid.title, paid.network].every((word) => typeof word === "string");
-    return words && ["task", "grade", "exam"].includes(paid.kind) && Number.isFinite(paid.at) && /^\d+$/.test(paid.amount) && /^0x[0-9a-f]{64}$/.test(paid.nonce) ? paid : undefined;
+    const parts = paid.parts === undefined || (Array.isArray(paid.parts) && paid.parts.every((name) => typeof name === "string"));
+    return words && parts && ["task", "grade", "exam"].includes(paid.kind) && Number.isFinite(paid.at) && /^\d+$/.test(paid.amount) && /^0x[0-9a-f]{64}$/.test(paid.nonce) ? paid : undefined;
   } catch {
     return undefined;
   }

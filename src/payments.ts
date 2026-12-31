@@ -13,6 +13,8 @@ import { createLimits, type Hold, type Limits, type Refusal } from "./limits.js"
 import type { Buys } from "./shared.js";
 import { heldBy, NOTE, orderFile, type OpenTask, type OpenTasks, type Order, type Orders } from "./orders.js";
 import { nonceOf, paymentRecord, recordPath, savedPayments, type Paid } from "./record.js";
+import { partsIn, partsReport } from "./brief-parts.js";
+import { partsNote, reportOf } from "./parts.js";
 import { outcome, PASS_ON, statement, type Moved, type Statement } from "./statement.js";
 import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
 
@@ -754,7 +756,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const withdrawn = `The call was cancelled before any payment was signed, so nothing was ${kind === "task" ? "posted" : "graded"}. Nothing was charged.`;
     if (cancel?.aborted) throw new Error(withdrawn);
     const title = "job" in body ? `Lean proof of ${body.decl}` : (body.title ?? "");
-    const payment: Payment = { buys: { kind, title } };
+    const parts = kind === "task" && "brief" in body ? partsIn(body.brief) : undefined;
+    const payment: Payment = { buys: { kind, title, ...(parts ? { parts } : {}) } };
     const price = () => `${formatUnits(payment.hold?.amount ?? 0n)} ${config.token}`;
     const receipt = (id: string) => {
       if (payment.hold) held.set(keyed(kind, id), payment.hold);
@@ -1279,12 +1282,14 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (view.state === "failed") await release("task", order);
     // The other agents get a refund's room back as soon as this one reads it.
     if (["paid-out", "refunded"].includes(String(view.state))) await settleShared(5_000, order).catch(() => undefined);
+    const saved = await onRecord(order);
     // Results are served by the desk itself; anything else is left as a link.
     if (typeof view.result === "string" && view.result.startsWith(`${config.desk}/records/`)) {
       try {
         const text = await fetchImpl(view.result, { signal: AbortSignal.timeout(20_000) });
         if (text.ok) {
           const { text: full, cut } = await capped(text);
+          if (saved?.parts && !cut && !reportOf(view)) view.task = { ...(view.task as object | undefined), parts: partsReport(saved.parts, full) };
           view.resultText =
             full.length <= RESULT_LIMIT && !cut
               ? full
@@ -1295,16 +1300,21 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       }
     }
     const told = guidance(view, config);
-    const report = await stated(order, view);
-    return { ...view, ...told, ...(report ? { ...report, next: `${told.next} ${PASS_ON}` } : {}) };
+    const next = told.next + partsNote(view);
+    const report = await stated(order, view, saved);
+    return { ...view, ...told, next, ...(report ? { ...report, next: `${next} ${PASS_ON}` } : {}) };
+  }
+
+  /** The payment for an order as this machine recorded it. */
+  async function onRecord(order: string): Promise<Paid | undefined> {
+    const saved = await savedPayments(recordPath(config, account().address)).catch(() => undefined);
+    return saved?.payments.find(({ kind, id }) => kind === "task" && id.toLowerCase() === order.toLowerCase());
   }
 
   /** The owner's statement of an order that has an outcome, with each payment looked up on the chain this server pays on. */
-  async function stated(order: string, view: Record<string, unknown>): Promise<Statement | undefined> {
+  async function stated(order: string, view: Record<string, unknown>, mine: Paid | undefined): Promise<Statement | undefined> {
     if (!outcome(view, config.terms.finalAfter)) return undefined;
     const wallet = account().address;
-    const saved = await savedPayments(recordPath(config, wallet)).catch(() => undefined);
-    const mine = saved?.payments.find(({ kind, id }) => kind === "task" && id.toLowerCase() === order.toLowerCase());
     const network = typeof view.network === "string" ? view.network : (mine?.network ?? config.network);
     const here = network === config.network;
     const { chain } = here ? config : paidOn(network);
@@ -1475,7 +1485,7 @@ const PAYMENT_HEADERS = ["payment-signature", "x-payment"];
 
 /** One payment as it goes: what it holds against the limits, what was signed, and the header it left in. */
 interface Payment {
-  buys: Pick<Paid, "kind" | "title">;
+  buys: Pick<Paid, "kind" | "title" | "parts">;
   hold?: Hold;
   signed?: { payload: unknown };
   header?: [string, string];

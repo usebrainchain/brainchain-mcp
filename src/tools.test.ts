@@ -363,7 +363,7 @@ describe("callTool", () => {
     }
     expect(posted).toHaveLength(4);
     const schema = postTaskTool(resolveConfig({}).terms).inputSchema as { properties: Record<string, unknown>; required: string[] };
-    expect(Object.keys(schema.properties)).toEqual(["title", "brief", "levels", "passIndex", "answers", "budget"]);
+    expect(Object.keys(schema.properties)).toEqual(["title", "brief", "levels", "passIndex", "parts", "answers", "budget"]);
     expect(schema.required).toEqual(["title", "brief", "levels"]);
   });
 
@@ -392,7 +392,7 @@ describe("callTool", () => {
     };
     const post = await callTool(counting, POST_TASK_NAME, { title: "t", brief: "b", levels: ["good", "ok"], extra: "field" });
     expect(post.isError).toBe(true);
-    expect(body(post)).toEqual({ error: "Unknown field: extra. This tool takes only title, brief, levels, passIndex, answers, budget." });
+    expect(body(post)).toEqual({ error: "Unknown field: extra. This tool takes only title, brief, levels, passIndex, parts, answers, budget." });
     const get = await callTool(counting, GET_TASK_NAME, { order: `0x${"a".repeat(64)}`, one: 1, two: 2 });
     expect(get.isError).toBe(true);
     expect(body(get)).toEqual({ error: "Unknown fields: one, two. This tool takes only order." });
