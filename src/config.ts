@@ -138,6 +138,8 @@ export interface Config {
   daily?: bigint;
   /** The budget this server draws on together with other agents, and its token for it, when the operator set one. */
   shared?: { url: string; token: string };
+  /** The signed list of what this server may buy, and the address whose signature it takes, when the operator set them. */
+  purchases?: { file: string; owner: `0x${string}` };
   /** Where the daily limit's spending record is kept. */
   stateDir: string;
   terms: Terms;
@@ -192,7 +194,7 @@ export function expandHome(path: string): string {
 }
 
 /** A relative path would follow whatever directory the client starts in, and a daily limit kept there would reset without a word. */
-function envDirectory(env: Record<string, string | undefined>, name: string, fallback: string): string {
+function envPath(env: Record<string, string | undefined>, name: string, fallback: string): string {
   const raw = envString(env, name);
   if (raw === undefined) return fallback;
   const path = expandHome(raw);
@@ -227,6 +229,15 @@ function envShared(env: Record<string, string | undefined>): Config["shared"] {
   return { url: envPrivateUrl(env, "BRAINCHAIN_SHARED_BUDGET_URL", url), token };
 }
 
+/** The list alone would let whoever writes the file approve payments, so the address that signs it is set beside it. */
+function envPurchases(env: Record<string, string | undefined>): Config["purchases"] {
+  const file = envString(env, "BRAINCHAIN_PURCHASES_FILE");
+  const owner = envString(env, "BRAINCHAIN_PURCHASES_OWNER");
+  if (!file && !owner) return undefined;
+  if (!file || !owner) throw new Error("BRAINCHAIN_PURCHASES_FILE and BRAINCHAIN_PURCHASES_OWNER must be set together.");
+  return { file: envPath(env, "BRAINCHAIN_PURCHASES_FILE", file), owner: envAddress(env, "BRAINCHAIN_PURCHASES_OWNER", owner) };
+}
+
 /** Settings only a payment reads: one the server cannot use stops the tools that pay, and the rest go on without it. */
 export const PAYMENT_SETTINGS = [
   "BRAINCHAIN_MAX_PRICE_UNITS",
@@ -234,6 +245,8 @@ export const PAYMENT_SETTINGS = [
   "BRAINCHAIN_DAILY_UNITS",
   "BRAINCHAIN_SHARED_BUDGET_URL",
   "BRAINCHAIN_SHARED_BUDGET_TOKEN",
+  "BRAINCHAIN_PURCHASES_FILE",
+  "BRAINCHAIN_PURCHASES_OWNER",
   "BRAINCHAIN_MAX_BOND_UNITS",
   "BRAINCHAIN_STATE_DIR",
   "BRAINCHAIN_PAY_TO",
@@ -278,6 +291,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
   const refuses = { task: refused(PRICE.task, "posts"), grade: refused(PRICE.grade, "grades") };
 
   const shared = envShared(env);
+  const purchases = envPurchases(env);
   return {
     name,
     payOn,
@@ -295,7 +309,8 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
     budget,
     ...(daily !== undefined ? { daily } : {}),
     ...(shared ? { shared } : {}),
-    stateDir: envDirectory(env, "BRAINCHAIN_STATE_DIR", join(homedir(), ".brainchain")),
+    ...(purchases ? { purchases } : {}),
+    stateDir: envPath(env, "BRAINCHAIN_STATE_DIR", join(homedir(), ".brainchain")),
     maxBond,
     ...(bonds ? { bonds } : {}),
     brainchainId: BRAINCHAIN_ID[name],

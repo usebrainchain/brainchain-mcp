@@ -1,7 +1,6 @@
 import { join } from "node:path";
 
 import type { ClientEvmSigner } from "@x402/evm";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { wrapFetchWithPayment, x402Client, type PaymentRequirements } from "@x402/fetch";
 import { keccak256, parseAbi, RpcRequestError, toBytes } from "viem";
 
@@ -10,6 +9,7 @@ import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINU
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
 import { stateDirProblem } from "./daily.js";
 import { createLimits, type Hold, type Limits, type Refusal } from "./limits.js";
+import { NumberedScheme, purchaseGate, type Purchase } from "./purchases.js";
 import type { Buys } from "./shared.js";
 import { heldBy, NOTE, orderFile, type OpenTask, type OpenTasks, type Order, type Orders } from "./orders.js";
 import { nonceOf, paymentRecord, recordPath, savedPayments, type Paid } from "./record.js";
@@ -23,6 +23,7 @@ const CANCELLED = "cancelled";
 const DAILY_REASON = "daily limit";
 const NAMED_REASON = "named budget";
 const SHARED_REASON = "shared budget";
+const UNAPPROVED = "not approved";
 /** A result longer than this is cut, with a link to the rest. */
 export const RESULT_LIMIT = 20_000;
 /** The token calls this server makes, for Permit2's allowance on a payment and the registry's on a bond. */
@@ -105,6 +106,8 @@ export interface DeskOptions {
   refunded?: (tx: `0x${string}`) => Promise<bigint>;
   /** All that a transaction on the payment chain moved from the paying wallet to the desk, read as `refunded` is. */
   charged?: (tx: `0x${string}`) => Promise<bigint>;
+  /** Whether a payment that carries this number was taken from the paying wallet; throws when it cannot be read. */
+  used?: (number: `0x${string}`) => Promise<boolean>;
   postTimeoutMs?: number;
   /** How long a paid sitting the desk has not opened yet waits before the same request is sent again. */
   askAgainMs?: number;
@@ -214,6 +217,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   const fetchImpl = options.fetch ?? fetch;
   const account = () => (typeof signer === "function" ? signer() : signer);
   const limits = options.limits ?? createLimits(config, account);
+  const unread = async (): Promise<never> => {
+    throw new Error("no reader");
+  };
+  const gate = config.purchases && purchaseGate(config, () => account().address, options.used ?? unread);
   const endpoint = `${config.desk}/x402/tasks`;
   const gradesEndpoint = `${config.desk}/x402/grades`;
   const route = { task: endpoint, grade: gradesEndpoint, exam: `${config.desk}/x402/exams` };
@@ -398,7 +405,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   async function postSet(brief: string, task: TaskRequest | LeanProofRequest, answers: number, signal?: AbortSignal, budget?: string): Promise<unknown> {
     const keys = Array.from({ length: answers }, (_, i) => (i === 0 ? brief : `${brief}#${i + 1}`));
     const unpaid = keys.filter((key) => !recent.has(key)).length;
-    if (unpaid > 0) await affords(unpaid, budget);
+    if (unpaid > 0) await affords(task, unpaid, budget);
     // Sent together: one after another, three slow posts would outlast a client that gives up after 60 seconds.
     const now = Date.now();
     const settled = await Promise.allSettled(keys.map((key) => once(key, now, () => pay("task", task, signal, budget), "task")));
@@ -415,7 +422,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /** Refuses a set of `count` tasks before the first is signed when the limits or the wallet cannot cover them all. */
-  async function affords(count: number, budget?: string): Promise<void> {
+  async function affords(task: TaskRequest | LeanProofRequest, count: number, budget?: string): Promise<void> {
     const deadline = AbortSignal.timeout(10_000);
     const [each, funds] = await Promise.all([expectedPrice(deadline), options.funds ? until(deadline, options.funds()).catch(() => undefined) : undefined]);
     const total = each * BigInt(count);
@@ -434,6 +441,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       throw new PaymentRefused(`${cost}, and Permit2 may spend ${formatUnits(funds.allowance)} of this wallet's ${config.token}, so none was posted. Nothing was charged. Ask your operator to run \`${approveCommand}\` with the key this server uses; it needs a little ETH on ${config.chain}.`);
     }
     if (budget !== undefined) await fits(budget, total, costs);
+    const open = await gate?.open("task", titleOf(task), each);
+    if (open !== undefined && open < count) {
+      throw new PaymentRefused(`${count === 1 ? "The answer still to post needs a purchase" : `The ${count} answers to post each need a purchase`} your owner approved under this title, and ${open === 0 ? "none is" : open === 1 ? "one is" : `${open} are`} open, so none was posted. Nothing was charged.`);
+    }
   }
 
   /** What a task is about to cost. A price over the cap, or one that cannot be read, is for the payment itself to refuse and explain. */
@@ -684,7 +695,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    */
   function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false, cancel?: AbortSignal, budget?: string, signed?: (order: string, amount: bigint) => Promise<void>): typeof fetch {
     const client = x402Client.fromConfig({
-      schemes: [{ network: config.network, client: new ExactEvmScheme(account()) }],
+      schemes: [{ network: config.network, client: new NumberedScheme(account(), () => payment.purchase?.number) }],
       ...(authorize ? { paymentRequirementsSelector: (_version: number, offers: PaymentRequirements[]) => byAuthorization(offers)! } : {}),
       spendControls: { allowedAssets: [{ network: config.network, asset: config.asset, maxAmountPerPayment: cap.toString() }] },
       policies: [
@@ -702,6 +713,12 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // the first await, so no other call can pass the check in between.
     client.onBeforePaymentCreation(async ({ selectedRequirements }) => {
       if (cancel?.aborted) return { abort: true, reason: CANCELLED };
+      const approved = await gate?.take(payment.buys.kind, payment.buys.title, BigInt(selectedRequirements.amount));
+      if (typeof approved === "string") {
+        payment.unapproved = `${approved} Nothing was charged. Ask your owner to approve it; do not change the title to match another purchase.`;
+        return { abort: true, reason: UNAPPROVED };
+      }
+      if (approved) payment.purchase = approved;
       const take = () => limits.take(BigInt(selectedRequirements.amount), budget);
       let taken = await take();
       if (taken === "shared budget") {
@@ -732,12 +749,16 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // through weak references only, so once garbage is collected a deadline set on the request
     // never fires. Each request it sends carries the deadline itself, which the timer keeps alive.
     // A redirect would carry the signed payment to wherever the desk's answer points.
-    return wrapFetchWithPayment((input, init) => {
+    const send = wrapFetchWithPayment((input, init) => {
       const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
       const name = PAYMENT_HEADERS.find((header) => headers.has(header));
       if (name) payment.header = [name, headers.get(name)!];
       return fetchImpl(input, { ...init, redirect: "error", signal });
     }, client);
+    return (input, init) =>
+      send(input, init).finally(() => {
+        if (payment.purchase) gate!.release(payment.purchase);
+      });
   }
 
   /** Short enough that a possiblyCharged reply reaches a client that gives up after 60 seconds. */
@@ -755,7 +776,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const url = route[kind];
     const withdrawn = `The call was cancelled before any payment was signed, so nothing was ${kind === "task" ? "posted" : "graded"}. Nothing was charged.`;
     if (cancel?.aborted) throw new Error(withdrawn);
-    const title = "job" in body ? `Lean proof of ${body.decl}` : (body.title ?? "");
+    const title = titleOf(body);
     const parts = kind === "task" && "brief" in body ? partsIn(body.brief) : undefined;
     const payment: Payment = { buys: { kind, title, ...(parts ? { parts } : {}) } };
     const price = () => `${formatUnits(payment.hold?.amount ?? 0n)} ${config.token}`;
@@ -763,6 +784,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       if (payment.hold) held.set(keyed(kind, id), payment.hold);
       return kind === "task" ? { order: id, price: price(), statusUrl: `${endpoint}/${id}`, ...(budget === undefined ? {} : { budget }) } : { grade: id, price: price(), statusUrl: `${gradesEndpoint}/${id}` };
     };
+
+    const approved = () => (payment.purchase ? { approved: { list: payment.purchase.list, purchase: payment.purchase.item } } : {});
 
     const note = (order: string, amount: bigint) => remember({ id: order, order, title, amount, token: config.token, at: Date.now(), network: config.network, desk: config.desk, state: "held" });
 
@@ -786,7 +809,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
         await unreserve(payment);
         throw new Error(withdrawn);
       }
-      const why = await explainUnsigned(kind, error, payment.refused);
+      const why = payment.unapproved ?? (await explainUnsigned(kind, error, payment.refused));
       throw /Payment creation aborted: |rejected by spendControls/.test(firstLine(error)) ? new PaymentRefused(why) : new Error(why);
     } finally {
       cancel?.removeEventListener("abort", stop);
@@ -806,7 +829,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       const failed = kind === "grade" && reply.state === "failed";
       if (cancelled || failed) await unreserve(payment);
       if (failed) await release(kind, id);
-      const done = { ...reply, ...receipt(id), ...(cancelled ? { duplicate: true } : {}) };
+      const done = { ...reply, ...receipt(id), ...(cancelled ? { duplicate: true } : approved()) };
       return kind === "task" ? done : { ...done, ...gradeGuidance(done) };
     }
     // A 402 may have charged the payment unless the desk has no order for it or gave it up, which it is asked below.
@@ -1032,7 +1055,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       // No payment was signed, so nothing can have been charged. This is BrainChain turning the request away before
       // the desk asked for payment, such as a wallet that does not hold the id, and its reason is passed on.
       await unreserve(payment);
-      if (answer instanceof Error) throw new Error(await explainUnsigned("exam", answer, payment.refused));
+      if (answer instanceof Error) throw new Error(payment.unapproved ?? (await explainUnsigned("exam", answer, payment.refused)));
       const reply = (await until(limit.signal, jsonObject(answer)).catch(() => undefined)) ?? {};
       if (answer.ok) throw new Error(`The desk at ${config.desk} answered ${answer.status} without asking for payment, so no sitting was opened. Check BRAINCHAIN_DESK_URL. Nothing was charged.`);
       const said = typeof reply.error === "string" ? reply.error.trim() : "";
@@ -1480,6 +1503,8 @@ function byAuthorization<T extends { extra?: Record<string, unknown> }>(offers: 
   return offers.find((offer) => offer.extra?.assetTransferMethod !== "permit2") ?? offers[0];
 }
 
+const titleOf = (body: TaskRequest | LeanProofRequest | GradeRequest) => ("job" in body ? `Lean proof of ${body.decl}` : (body.title ?? ""));
+
 /** The headers an x402 payment travels in: version 2's, and version 1's. */
 const PAYMENT_HEADERS = ["payment-signature", "x-payment"];
 
@@ -1489,6 +1514,10 @@ interface Payment {
   hold?: Hold;
   signed?: { payload: unknown };
   header?: [string, string];
+  /** The purchase on the owner's list it is for, when the server pays only for those. */
+  purchase?: Purchase;
+  /** Why the owner's list does not cover it. */
+  unapproved?: string;
   /** Why every term the desk offered was turned down, when all were. */
   refused?: string;
   /** Whether the offer taken moves the token through Permit2, which needs an approval first. */

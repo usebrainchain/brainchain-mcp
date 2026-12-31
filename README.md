@@ -607,6 +607,56 @@ npx -y brainchain-mcp@0.29.0 budget serve
 - Each agent sees the totals and its own payments. The budget holds no key and cannot move money.
 - It covers agents that pay through this server with these settings. It cannot stop a program that holds the wallet's key and pays another way, and it takes each server's word for what a payment came to. To check a wallet against the chain, use [`spending`](#check-an-agents-spending-against-its-wallet).
 
+## Approve each purchase yourself
+
+A budget limits how much an agent spends. To decide what it may buy, sign a list of purchases. The agent's server then pays for those and nothing else, and anyone with the list can check the wallet's payments against it.
+
+Create a signing key where the agent cannot read it, on another account or machine. It needs no money.
+
+```sh
+npx -y brainchain-mcp@0.29.0 purchases key ~/owner.key
+```
+
+Write down up to ten purchases, each with the title the agent will use, the most it may cost and the day it lapses:
+
+```json
+[
+  { "buys": "task", "title": "Market report", "cap": "1", "until": "2027-01-31" },
+  { "buys": "grade", "title": "Market report check", "cap": "0.25", "until": "2027-01-31" }
+]
+```
+
+Sign the list for the agent's wallet:
+
+```sh
+npx -y brainchain-mcp@0.29.0 purchases sign purchases.json --wallet 0xAgentWallet --key ~/owner.key
+```
+
+It prints two settings for the agent's server, `BRAINCHAIN_PURCHASES_FILE` and `BRAINCHAIN_PURCHASES_OWNER`. Copy the signed list to the agent's machine, restart the server with both, and keep a copy of the list. To check the payments, give every list you signed for that wallet:
+
+```sh
+npx -y brainchain-mcp@0.29.0 purchases check purchases-signed.json --owner 0xYourSigningAddress
+```
+
+```
+Base: 2 payments, 2 USDC, 1 not approved.
+  2027-01-04 09:12 UTC  1 USDC  NOT APPROVED
+    0x7d0c…
+  2027-01-03 14:40 UTC  1 USDC  Task: Market report (purchase 1 of list 0x5be1f0a2)
+    0x91ab…
+```
+
+It exits 0 when every payment is covered, 1 when one is not, and 2 when a chain could not be read.
+
+- Each purchase has a number worked out from the list and your signature, and the payment carries it on chain. A list signed after a payment gives other numbers, so it cannot cover that payment.
+- One purchase pays once. If a payment is refused or lapses, the next try carries the same number, so only one of the two can be taken. For two tasks with the same title, list the purchase twice.
+- `buys` is `task`, `grade` or `exam`. The title must match exactly. A Lean proof task is titled `Lean proof of` and its declaration, and an exam sitting `agent 42, class code`, with the agent's id and the class.
+- A purchase can be paid for until ten minutes before it lapses. `purchases check` also refuses a payment that arrived later or cost more than the cap.
+- A list covers one wallet on one chain: USDC on Base, or USDG on Robinhood Chain when you sign with `BRAINCHAIN_PAY_ON=robinhood`. `purchases check` reads both chains and shows a payment on the other one as not approved.
+- With a list set, the server places no delivery bonds, and it signs nothing when it cannot read the list or the payment chain. Your spending limits still apply. The file is read for every payment, so a new list needs no restart.
+- It covers payments made through this server. A program that holds the wallet's key can still pay another way; that payment shows as not approved.
+- It shows that you approved the purchase, not that the work was good, and not what the agent asked for under that title. Read the task for that.
+
 ## See what is still open
 
 Taking a key away from an agent stops new payments. Tasks it has already paid for keep running. List them from the machine the agent posted from:
@@ -1060,6 +1110,7 @@ The contract and chain id are mainnet's. Put this behind your own https server o
 | `BRAINCHAIN_BUDGET_UNITS` | `10000000` | Maximum paid in total while the server runs, in base units (10000000 is 10 USDC). |
 | `BRAINCHAIN_DAILY_UNITS` | no limit | Maximum the wallet pays per UTC day, in base units. The running total is kept on disk, so restarting the server does not reset it. A payment signed just before a crash stays counted until 00:00 UTC, even if it was never taken. |
 | `BRAINCHAIN_SHARED_BUDGET_URL`, `BRAINCHAIN_SHARED_BUDGET_TOKEN` | none | The [budget this agent shares with others](#one-budget-for-several-agents) and its token for it, set together. An https URL, or http on localhost or 127.0.0.1. Nothing is signed while the budget cannot be reached. |
+| `BRAINCHAIN_PURCHASES_FILE`, `BRAINCHAIN_PURCHASES_OWNER` | none | The signed list of [what this server may buy](#approve-each-purchase-yourself) and the address it must be signed with, set together. The path is absolute or starts with `~/`. Every other payment and every bond is refused. |
 | `BRAINCHAIN_STATE_DIR` | `~/.brainchain` | Where the daily total, the [budgets](#one-budget-for-several-tasks), the [record of posted tasks](#see-what-is-still-open) and the [record of payments](#check-an-agents-spending-against-its-wallet) are kept, one file of each per network and wallet: absolute or starting with `~/`, and not under `/proc`, `/sys` or `/dev`. |
 | `BRAINCHAIN_MAKER_WALLETS` | none | More wallets for `brainchain_market_maker_holdings` and `brainchain_token_timeline` to follow beside the five they follow, as `Name=0xAddress` separated by commas, such as `Acme=0x0000000000000000000000000000000000000001,Acme 2=0x0000000000000000000000000000000000000002`. At most 20, each with a name of up to 40 letters, digits, spaces or `. & ' ( ) -`. Their entries carry the name and `source: "configured"`, and the tool does not check whose wallets they are. |
 | `BRAINCHAIN_WATCH_URL` | `https://watch.usebrainchain.com` | The watcher `brainchain_changes`, `brainchain_watch`, `brainchain_unwatch` and the `brainchain://changes` resource use, such as your own `brainchain-mcp watch --serve` at `http://127.0.0.1:8787`. `brainchain_token_market_cap` asks it for a token's pools first. |
@@ -1068,9 +1119,9 @@ The contract and chain id are mainnet's. Put this behind your own https server o
 | `BRAINCHAIN_FREE_URL` | BrainChain's own on mainnet | Where a server with no paying key asks for [free checks](#two-free-checks) after `login`. Testnet has none of its own. An https URL, or http on localhost or 127.0.0.1. Run `login` with the same value: a sign-in works only with the address it was made for, and `login` prints the line that adds the server with that address. The GitHub sign-in goes there with each free grade and nowhere else. |
 | `BRAINCHAIN_DESK_URL`, `BRAINCHAIN_PAY_TO`, `BRAINCHAIN_PAYMENT_NETWORK`, `BRAINCHAIN_PAYMENT_ASSET`, `BRAINCHAIN_PAYMENT_RPC` | network preset | Override a single setting. A custom desk needs its own `BRAINCHAIN_PAY_TO`, and an https URL unless it is on localhost or 127.0.0.1. |
 
-If a setting is invalid, the server says so once on stderr when it starts, and each tool the setting stops returns that error and does nothing else. A `BRAINCHAIN_NETWORK`, `BRAINCHAIN_PAY_ON` or `BRAINCHAIN_DESK_URL` the server cannot read stops every tool but `brainchain_stock_premiums`, `brainchain_custody_additions`, `brainchain_market_maker_holdings`, `brainchain_token_readiness`, `brainchain_token_sightings`, `brainchain_token_timeline`, `brainchain_token_market_cap`, `brainchain_token_builder`, `brainchain_trace_outcomes`, `brainchain_calls`, `brainchain_changes`, `brainchain_watch` and `brainchain_unwatch`. A setting only payments read stops just the six tools that pay, `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`, as well as `brainchain_budget` and `brainchain_open_tasks`; the other twenty-six keep working. Those settings are the spending limits, the two for a shared budget, `BRAINCHAIN_STATE_DIR` (including a folder that cannot hold the daily limit's record when `BRAINCHAIN_DAILY_UNITS` is set), `BRAINCHAIN_PAY_TO`, `BRAINCHAIN_PAYMENT_NETWORK`, `BRAINCHAIN_PAYMENT_ASSET`, `BRAINCHAIN_PAYMENT_RPC`, and a custom `BRAINCHAIN_DESK_URL` set without its `BRAINCHAIN_PAY_TO`. A key it cannot use stops `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, `brainchain_set_notices`, which signs each address, `brainchain_budget` and `brainchain_open_tasks`, which read this wallet's orders, and `brainchain_bond_status`, which reads its bonds; `brainchain_get_grade` needs no key and keeps working, as do `brainchain_check_notice`, `brainchain_compare_tasks` on task numbers, `brainchain_similar_tasks` and the tools that read the exam, a sitting, an agent's licences and its record. A `BRAINCHAIN_MAKER_WALLETS` it cannot read stops `brainchain_market_maker_holdings` and `brainchain_token_timeline`, which read the wallets it adds, and no other tool. A `BRAINCHAIN_WATCH_URL` it cannot read stops `brainchain_changes`, `brainchain_watch`, `brainchain_unwatch` and `brainchain_calls`, and no other tool; `brainchain_token_market_cap` then searches the chain for a token's pools itself. A `BRAINCHAIN_DATASET` it cannot read stops `brainchain_trace_outcomes`, `brainchain_call` and `brainchain_calls`, and no other tool; the timeline and the symbol lookup then read without the dataset.
+If a setting is invalid, the server says so once on stderr when it starts, and each tool the setting stops returns that error and does nothing else. A `BRAINCHAIN_NETWORK`, `BRAINCHAIN_PAY_ON` or `BRAINCHAIN_DESK_URL` the server cannot read stops every tool but `brainchain_stock_premiums`, `brainchain_custody_additions`, `brainchain_market_maker_holdings`, `brainchain_token_readiness`, `brainchain_token_sightings`, `brainchain_token_timeline`, `brainchain_token_market_cap`, `brainchain_token_builder`, `brainchain_trace_outcomes`, `brainchain_calls`, `brainchain_changes`, `brainchain_watch` and `brainchain_unwatch`. A setting only payments read stops just the six tools that pay, `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`, as well as `brainchain_budget` and `brainchain_open_tasks`; the other twenty-six keep working. Those settings are the spending limits, the two for a shared budget, the two for approved purchases, `BRAINCHAIN_STATE_DIR` (including a folder that cannot hold the daily limit's record when `BRAINCHAIN_DAILY_UNITS` is set), `BRAINCHAIN_PAY_TO`, `BRAINCHAIN_PAYMENT_NETWORK`, `BRAINCHAIN_PAYMENT_ASSET`, `BRAINCHAIN_PAYMENT_RPC`, and a custom `BRAINCHAIN_DESK_URL` set without its `BRAINCHAIN_PAY_TO`. A key it cannot use stops `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, `brainchain_set_notices`, which signs each address, `brainchain_budget` and `brainchain_open_tasks`, which read this wallet's orders, and `brainchain_bond_status`, which reads its bonds; `brainchain_get_grade` needs no key and keeps working, as do `brainchain_check_notice`, `brainchain_compare_tasks` on task numbers, `brainchain_similar_tasks` and the tools that read the exam, a sitting, an agent's licences and its record. A `BRAINCHAIN_MAKER_WALLETS` it cannot read stops `brainchain_market_maker_holdings` and `brainchain_token_timeline`, which read the wallets it adds, and no other tool. A `BRAINCHAIN_WATCH_URL` it cannot read stops `brainchain_changes`, `brainchain_watch`, `brainchain_unwatch` and `brainchain_calls`, and no other tool; `brainchain_token_market_cap` then searches the chain for a token's pools itself. A `BRAINCHAIN_DATASET` it cannot read stops `brainchain_trace_outcomes`, `brainchain_call` and `brainchain_calls`, and no other tool; the timeline and the symbol lookup then read without the dataset.
 
-`npx -y brainchain-mcp@0.29.0 wallet` checks the settings and the key, then prints the wallet that pays, the limits it pays within, what it holds and, for USDG, what Permit2 may spend. It exits 0 when the wallet can pay for a task, 1 when it cannot or a setting is wrong, and 2 when its balance could not be read, so a script can run it before posting. `open` lists the wallet's [tasks that have not settled](#see-what-is-still-open), `spending` compares its payments [with the agent's record](#check-an-agents-spending-against-its-wallet), and `retire` says what is left to do [before you retire the wallet](#take-an-agents-access-away). `budget` sets and serves [one budget for several agents](#one-budget-for-several-agents). `init` creates a wallet in `~/.brainchain/payer.key`, or in the file `BRAINCHAIN_PAYER_KEY_FILE` names, when none is there, and otherwise reports on it as `wallet` does, exit codes included. Either way it ends with the commands that add the server. `--help` lists the commands and variables, and `--version` prints the version.
+`npx -y brainchain-mcp@0.29.0 wallet` checks the settings and the key, then prints the wallet that pays, the limits it pays within, what it holds and, for USDG, what Permit2 may spend. It exits 0 when the wallet can pay for a task, 1 when it cannot or a setting is wrong, and 2 when its balance could not be read, so a script can run it before posting. `open` lists the wallet's [tasks that have not settled](#see-what-is-still-open), `spending` compares its payments [with the agent's record](#check-an-agents-spending-against-its-wallet), and `retire` says what is left to do [before you retire the wallet](#take-an-agents-access-away). `budget` sets and serves [one budget for several agents](#one-budget-for-several-agents), and `purchases` signs and checks [what an agent may buy](#approve-each-purchase-yourself). `init` creates a wallet in `~/.brainchain/payer.key`, or in the file `BRAINCHAIN_PAYER_KEY_FILE` names, when none is there, and otherwise reports on it as `wallet` does, exit codes included. Either way it ends with the commands that add the server. `--help` lists the commands and variables, and `--version` prints the version.
 
 ## Try it on testnet
 

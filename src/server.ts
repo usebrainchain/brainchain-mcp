@@ -3,7 +3,7 @@ import { isAbsolute } from "node:path";
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ErrorCode, ListResourcesRequestSchema, ListToolsRequestSchema, McpError, ReadResourceRequestSchema, SubscribeRequestSchema, UnsubscribeRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { createPublicClient, defineChain, formatEther, http, isAddressEqual, maxUint256, parseAbi, parseEventLogs, WaitForTransactionReceiptTimeoutError, type PrivateKeyAccount } from "viem";
+import { BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError, createPublicClient, defineChain, formatEther, http, isAddressEqual, maxUint256, parseAbi, parseEventLogs, WaitForTransactionReceiptTimeoutError, type PrivateKeyAccount } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import { createLeanProofs, type LeanProofs } from "./attempts.js";
@@ -102,17 +102,17 @@ const KEY_HELP =
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Read here and never echoed. A file keeps the key out of the client's environment, which an agent's shell inherits. */
-function readKeyFile(given: string): string {
+function readKeyFile(given: string, setting: string): string {
   const path = expandHome(given);
-  if (!isAbsolute(path)) throw new Error("BRAINCHAIN_PAYER_KEY_FILE must be an absolute path or start with ~/.");
+  if (!isAbsolute(path)) throw new Error(`${setting} must be an absolute path or start with ~/.`);
   try {
     const stats = statSync(path);
-    if (!stats.isFile() || stats.size > 256) throw new Error(`BRAINCHAIN_PAYER_KEY_FILE must name a file holding only the key; ${path} does not.`);
-    if (process.platform !== "win32" && (stats.mode & 0o077) !== 0) throw new Error(`${path} can be read by other accounts on this machine. Run chmod 600 on it, then restart the server.`);
+    if (!stats.isFile() || stats.size > 256) throw new Error(`${setting} must name a file holding only the key; ${path} does not.`);
+    if (process.platform !== "win32" && (stats.mode & 0o077) !== 0) throw new Error(`${path} can be read by other accounts on this machine. Run chmod 600 on it${setting === "--key" ? "" : ", then restart the server"}.`);
     return readFileSync(path, "utf8");
   } catch (error) {
     const { code } = error as NodeJS.ErrnoException;
-    if (code) throw new Error(`BRAINCHAIN_PAYER_KEY_FILE could not be read: ${path} (${code}).`);
+    if (code) throw new Error(`${setting} could not be read: ${path} (${code}).`);
     throw error;
   }
 }
@@ -127,9 +127,15 @@ export function payerAccount(env: Record<string, string | undefined>): PrivateKe
     const shown = /[0-9a-f]{16,}/i.test(given) ? "" : ` ${given}`;
     throw new Error(`BRAINCHAIN_PAYER_KEY is not set: your MCP client passed the placeholder${shown} through unexpanded, so the variable was not set when the client started.`);
   }
-  const key = (file ? readKeyFile(file) : given)?.trim().replace(/^0x/i, "");
+  const key = (file ? readKeyFile(file, "BRAINCHAIN_PAYER_KEY_FILE") : given)?.trim().replace(/^0x/i, "");
   if (!file && !key) throw new Error("No paying key is set: point BRAINCHAIN_PAYER_KEY_FILE at a file holding the private key of the wallet that pays, 64 hex characters with or without 0x.");
-  const name = file ? "The key in BRAINCHAIN_PAYER_KEY_FILE" : "BRAINCHAIN_PAYER_KEY";
+  return accountOf(key, file ? "The key in BRAINCHAIN_PAYER_KEY_FILE" : "BRAINCHAIN_PAYER_KEY");
+}
+
+/** The account that signs an owner's list, from a key file the agent has no part in. */
+export const ownerAccount = (file: string): PrivateKeyAccount => accountOf(readKeyFile(file, "--key").trim().replace(/^0x/i, ""), "The key in the --key file");
+
+function accountOf(key: string | undefined, name: string): PrivateKeyAccount {
   if (!/^[0-9a-f]{64}$/i.test(key ?? "")) throw new Error(`${name} must be 64 hex characters, with or without 0x.`);
   try {
     const account = privateKeyToAccount(`0x${key}`);
@@ -212,6 +218,23 @@ export async function receivedIn(config: Config, address: `0x${string}`, tx: `0x
 /** All that one transaction moved from the wallet to the desk in the payment token; 0 when it reverted. */
 export async function chargedIn(config: Config, address: `0x${string}`, tx: `0x${string}`): Promise<bigint> {
   return (await transfersIn(config, tx)).filter(({ args }) => isAddressEqual(args.from, address) && isAddressEqual(args.to, config.payTo)).reduce((total, { args }) => total + args.value, 0n);
+}
+
+const NUMBERS = parseAbi(["function authorizationState(address authorizer, bytes32 nonce) view returns (bool)", "function nonceBitmap(address owner, uint256 word) view returns (uint256)"]);
+
+/** Whether the wallet has used `number` as a payment's nonce, with the token itself or through Permit2, which count apart. */
+export async function numberUsed(config: Config, address: `0x${string}`, number: `0x${string}`): Promise<boolean> {
+  const { reader } = chainClients(config);
+  const bit = BigInt(number);
+  const [direct, word] = await Promise.all([
+    reader.readContract({ address: config.asset, abi: NUMBERS, functionName: "authorizationState", args: [address, number] }).catch((error: unknown) => {
+      // A token without transfer authorizations has none that was used.
+      if (error instanceof BaseError && error.walk((cause) => cause instanceof ContractFunctionRevertedError || cause instanceof ContractFunctionZeroDataError)) return false;
+      throw error;
+    }),
+    reader.readContract({ address: PERMIT2, abi: NUMBERS, functionName: "nonceBitmap", args: [address, bit >> 8n] }),
+  ]);
+  return direct || ((word >> (bit & 255n)) & 1n) === 1n;
 }
 
 /** What a post needs the wallet to hold and Permit2 to spend: the desk's price, or under a raised ceiling the ceiling, since the price may have risen with it. */
@@ -387,6 +410,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     funds: async () => walletFunds(config, payer().address),
     refunded: (tx) => receivedIn(config, payer().address, tx),
     charged: (tx) => chargedIn(config, payer().address, tx),
+    used: (number) => numberUsed(config, payer().address, number),
   });
   // What the descriptions promise for a setting that cannot be used: a tool the setting stops answers with it
   // and touches nothing else. A setting only payments read stops the tools that pay, and so does a refused

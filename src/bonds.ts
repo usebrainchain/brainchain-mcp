@@ -286,6 +286,8 @@ export function createBonds(options: BondsOptions): Bonds {
       if (signal?.aborted) throw new Error(`The call was cancelled ${when}. Nothing was bonded.`);
     };
     stop("before anything was sent");
+    // A bond carries no purchase's number, so nobody could tell it from one the owner never saw.
+    if (config.purchases) throw new Error("This server pays only for purchases its owner approved, and a bond cannot be one of them. Nothing was bonded.");
     const t = await c.task(task);
     if (!t) throw new Error(`There is no task ${task} on BrainChain. Nothing was bonded.`);
     if (t.poster.toLowerCase() === c.account.toLowerCase()) throw new Error(`Task ${task} was posted by this wallet. A bond guarantees delivery to someone else; it earns no standing on a task the same wallet posted. Nothing was bonded.`);

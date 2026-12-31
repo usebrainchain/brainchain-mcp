@@ -104,6 +104,18 @@
           "isSecret": true
         },
         {
+          "name": "BRAINCHAIN_PURCHASES_FILE",
+          "description": "The signed list of what this server may buy, as `brainchain-mcp purchases sign` wrote it. Set it with BRAINCHAIN_PURCHASES_OWNER; every other payment and every bond is refused.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
+          "name": "BRAINCHAIN_PURCHASES_OWNER",
+          "description": "The address the list of purchases must be signed with, such as the one `brainchain-mcp purchases key` printed.",
+          "isRequired": false,
+          "format": "string"
+        },
+        {
           "name": "BRAINCHAIN_STATE_DIR",
           "description": "Folder where the daily total, the budgets and the records of tasks and payments are kept, one file of each per network and wallet. Defaults to ~/.brainchain.",
           "isRequired": false,

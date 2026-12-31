@@ -17,21 +17,21 @@ export interface InitOptions {
   funds?: (config: Config, address: `0x${string}`) => Promise<WalletFunds>;
 }
 
-const failed = (file: string, error: unknown) => new Error(`init could not create ${file} (${(error as NodeJS.ErrnoException).code ?? String(error)}).`);
+const failed = (file: string, error: unknown, by: string) => new Error(`${by} could not create ${file} (${(error as NodeJS.ErrnoException).code ?? String(error)}).`);
 
 /** Opened with O_EXCL, so a key already there is never replaced, not even by a second init running at the same moment. */
-function createKeyFile(file: string, path: string): boolean {
+export function createKeyFile(file: string, path: string, by = "init"): boolean {
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   } catch (error) {
-    throw failed(file, error);
+    throw failed(file, error, by);
   }
   try {
     writeFileSync(path, `${generatePrivateKey()}\n`, { mode: 0o600, flag: "wx" });
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw failed(file, error);
+    throw failed(file, error, by);
   }
 }
 

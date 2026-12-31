@@ -40,14 +40,14 @@ const LOGS_RPC: Record<string, string> = { "eip155:8453": "https://base-rpc.publ
 const LAG = 25n;
 const OVERRIDES = ["BRAINCHAIN_PAYMENT_NETWORK", "BRAINCHAIN_PAYMENT_ASSET", "BRAINCHAIN_PAYMENT_RPC"];
 
-interface Payment {
+export interface Payment {
   at: number;
   amount: bigint;
   tx: string;
   input: string;
 }
 
-interface Read {
+export interface Read {
   payments: Payment[];
   /** What BrainChain's payment address sent back to the wallet. */
   returned: bigint;
@@ -162,9 +162,9 @@ function chains(env: Env): Config[] {
   });
 }
 
-const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
-const minute = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
-const KIND = { task: "Task", grade: "Grade", exam: "Exam sitting" };
+export const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+export const minute = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+export const KIND = { task: "Task", grade: "Grade", exam: "Exam sitting" };
 
 export interface SpendingOptions {
   env: Env;
@@ -175,33 +175,40 @@ export interface SpendingOptions {
   retryMs?: number;
 }
 
-export async function runSpending(args: readonly string[], { env, log, fetch: fetchImpl = fetch, now = Date.now(), gapMs = GAP_MS, retryMs = RETRY_MS }: SpendingOptions): Promise<number> {
+/** What the wallet paid BrainChain on each chain since then, or in a few words why a chain could not be read. */
+export async function readPayments(wallet: Address, since: number, { env, fetch: fetchImpl = fetch, gapMs = GAP_MS, retryMs = RETRY_MS }: Pick<SpendingOptions, "env" | "fetch" | "gapMs" | "retryMs">): Promise<{ config: Config; read: Read | string }[]> {
+  return Promise.all(
+    chains(env).map(async (config) => {
+      const fetchFn = config.payOn === "robinhood" ? paced(fetchImpl, gapMs) : fetchImpl;
+      const client = (batch: false | { batchSize: number }) => createPublicClient({ transport: http(config.rpc, { batch, fetchFn, retryCount: 4, retryDelay: retryMs, timeout: 15_000 }) });
+      const read = await readChain({ reader: client({ batchSize: PACE[config.payOn].batch }), searcher: client(false) }, config, wallet, since).catch((error: unknown) => brief(error));
+      return { config, read };
+    }),
+  );
+}
+
+/** Said of a chain that could not be read. */
+export const unreadLine = ({ chain, payOn }: Config, why: string) => `${chain}: could not be read. ${printable(why)} Ask for fewer days, or set BRAINCHAIN_PAY_ON=${payOn} and BRAINCHAIN_PAYMENT_RPC to an endpoint of your own.`;
+
+export async function runSpending(args: readonly string[], { env, log, now = Date.now(), ...options }: SpendingOptions): Promise<number> {
   const { wallet: given, days } = parseArgs(args);
-  const configs = chains(env);
   const wallet = given ?? payerAccount(initWallet(env)).address;
   const since = now - days * DAY_MS;
-  const path = recordPath(configs[0]!, wallet);
+  const path = recordPath(resolveConfig(env), wallet);
   const saved: Saved = (await savedPayments(path)) ?? { payments: [], damaged: 0 };
 
   log(`${wallet}, payments to BrainChain since ${minute(since)}`);
-  const reads = await Promise.all(
-    configs.map(async (config) => {
-      const fetchFn = config.payOn === "robinhood" ? paced(fetchImpl, gapMs) : fetchImpl;
-      const client = (batch: false | { batchSize: number }) => createPublicClient({ transport: http(config.rpc, { batch, fetchFn, retryCount: 4, retryDelay: retryMs, timeout: 15_000 }) });
-      return readChain({ reader: client({ batchSize: PACE[config.payOn].batch }), searcher: client(false) }, config, wallet, since).catch((error: unknown) => brief(error));
-    }),
-  );
+  const reads = await readPayments(wallet, since, { env, ...options });
 
   let unread = saved.damaged > 0;
   let missing = 0;
   const unused: Paid[] = [];
-  configs.forEach((config, i) => {
-    const read = reads[i]!;
+  for (const { config, read } of reads) {
     log("");
     if (typeof read === "string") {
       unread = true;
-      log(`${config.chain}: could not be read. ${printable(read)} Ask for fewer days, or set BRAINCHAIN_PAY_ON=${config.payOn} and BRAINCHAIN_PAYMENT_RPC to an endpoint of your own.`);
-      return;
+      log(unreadLine(config, read));
+      continue;
     }
     const records = saved.payments.filter(({ network }) => network === config.network);
     const rows = match(read.payments, records);
@@ -218,7 +225,7 @@ export async function runSpending(args: readonly string[], { env, log, fetch: fe
       log(`  ${minute(at)}  ${fromUnits(amount, DECIMALS)} ${config.token}  ${what}`);
       log(`    ${tx}`);
     }
-  });
+  }
 
   log("");
   const first = saved.payments.reduce((earliest, { at }) => Math.min(earliest, at), Infinity);

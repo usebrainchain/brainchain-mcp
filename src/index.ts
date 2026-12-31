@@ -63,6 +63,8 @@ Usage:
                                  given an address, needs no key. See brainchain-mcp spending --help.
   brainchain-mcp budget          Set one budget for several agents, let each draw on it with a token of its own, and answer
                                  them before they pay. See brainchain-mcp budget --help.
+  brainchain-mcp purchases       Sign a list of what an agent may buy, and check which of its payments the list covers.
+                                 See brainchain-mcp purchases --help.
   brainchain-mcp watch           Watch public sources for changes about Robinhood Chain tokens, keep them in a log
                                  and serve them to brainchain_changes. See brainchain-mcp watch --help.
   brainchain-mcp solve [<problem> <file>]
@@ -93,6 +95,9 @@ Environment:
   BRAINCHAIN_SHARED_BUDGET_URL, BRAINCHAIN_SHARED_BUDGET_TOKEN
                               One budget drawn on with other agents: the address of a running \`brainchain-mcp budget serve\`
                               and this agent's token for it. Nothing is signed while it cannot be reached.
+  BRAINCHAIN_PURCHASES_FILE, BRAINCHAIN_PURCHASES_OWNER
+                              Pay only for what an owner approved: the list \`brainchain-mcp purchases sign\` wrote, and the
+                              address it was signed with. Every other payment and every bond is refused.
   BRAINCHAIN_MAX_BOND_UNITS   Maximum locked in one delivery bond on Shipped (default 10000000 = 10 USDG); bonds also draw on
                               the budget and the daily limit.
   BRAINCHAIN_STATE_DIR        Where the daily limit's record, the budgets and the records of tasks and payments are kept
@@ -166,14 +171,19 @@ if (budget && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(budget.KEEPER_USAGE);
   process.exit(0);
 }
+const purchases = command === "purchases" ? await import("./approve.js") : undefined;
+if (purchases && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(purchases.PURCHASES_USAGE);
+  process.exit(0);
+}
 if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire", "budget"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire", "budget", "purchases"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || command === "statement" || again ? 4 : 3];
-if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && command !== "budget" && extra !== undefined) {
+if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && command !== "budget" && command !== "purchases" && extra !== undefined) {
   fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "statement" ? "statement takes one order id" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
 }
 
@@ -212,6 +222,10 @@ if (command === undefined) {
   process.exitCode = await spending
     .runSpending(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
     .catch((error: unknown) => fail(error instanceof spending.SpendingUsageError ? `${error.message}\n\n${spending.SPENDING_USAGE}` : error instanceof Error ? error.message : String(error)));
+} else if (purchases) {
+  process.exitCode = await purchases
+    .runPurchases(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
+    .catch((error: unknown) => fail(error instanceof purchases.PurchasesUsageError ? `${error.message}\n\n${purchases.PURCHASES_USAGE}` : error instanceof Error ? error.message : String(error)));
 } else if (budget) {
   await budget
     .runKeeper(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
@@ -240,6 +254,12 @@ if (command === undefined) {
   if (config.shared) {
     const { sharedLine } = await import("./shared.js");
     const { line, room } = await sharedLine(config);
+    console.log(line);
+    if (!room) process.exitCode = 1;
+  }
+  if (config.purchases) {
+    const { approvedLine } = await import("./approve.js");
+    const { line, room } = await approvedLine(config, account.address);
     console.log(line);
     if (!room) process.exitCode = 1;
   }
