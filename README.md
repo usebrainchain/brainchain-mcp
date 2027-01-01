@@ -402,7 +402,7 @@ What a reply looks like before you pay for one. The ids, hashes, times and figur
   "network": "eip155:8453",
   "paymentTx": "0x3f1e…9b07",
   "taskId": "4812",
-  "board": "0xf72857aABB25Fe1393b57d2356A090A7000ED13e",
+  "board": "0xA5645907327Fe38667e3669f232bed4f146aC49B",
   "task": { "status": "graded", "accepted": true, "due": { "step": "dispute", "by": "2026-11-16T21:04:00.000Z" } },
   "result": "https://brain.usebrainchain.com/records/0x9e0c…77d1.txt",
   "done": true,
