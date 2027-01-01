@@ -16,6 +16,7 @@ import { SIGHTINGS_NAME } from "./sightings.js";
 import { TIMELINE_NAME } from "./timeline.js";
 import { CHANGES_NAME, UNWATCH_NAME, WATCH_NAME } from "./changes.js";
 import { COMPARE_NAME } from "./compare.js";
+import { CHECK_PAYEE_NAME } from "./payee.js";
 import { SIMILAR_NAME } from "./similar.js";
 import { resolveConfig } from "./config.js";
 import { CUSTODY_NAME } from "./custody.js";
@@ -59,7 +60,7 @@ const EXAM_TOOLS = [EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS
 
 async function connect(env: Record<string, string | undefined>, options: ServerOptions = {}) {
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
-  await createServer(env, "0.0.0-test", { log: () => {}, ...options }).connect(serverSide);
+  await createServer(env, "0.0.0-test", { log: () => {}, readTxt: async () => [], ...options }).connect(serverSide);
   const client = new Client({ name: "test", version: "0" });
   await client.connect(clientSide);
   return client;
@@ -88,7 +89,7 @@ describe("the server", () => {
     expect(client.getServerVersion()).toMatchObject({ name: "brainchain", title: "BrainChain" });
     expect(client.getInstructions()).toBe(INSTRUCTIONS);
     const { tools } = await client.listTools();
-    expect(tools.map((tool) => tool.name)).toEqual([POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, SET_NOTICES_NAME, CHECK_NOTICE_NAME, BUDGET_NAME, OPEN_NAME, COMPARE_NAME, SIMILAR_NAME, GRADE_NAME, GET_GRADE_NAME, PREMIUMS_NAME, CUSTODY_NAME, MAKERS_NAME, READINESS_NAME, SIGHTINGS_NAME, TIMELINE_NAME, MARKET_CAP_NAME, BUILDER_NAME, TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME, CHANGES_NAME, WATCH_NAME, UNWATCH_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, ...EXAM_TOOLS]);
+    expect(tools.map((tool) => tool.name)).toEqual([POST_TASK_NAME, POST_LEAN_PROOF_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, SET_NOTICES_NAME, CHECK_NOTICE_NAME, BUDGET_NAME, OPEN_NAME, COMPARE_NAME, SIMILAR_NAME, CHECK_PAYEE_NAME, GRADE_NAME, GET_GRADE_NAME, PREMIUMS_NAME, CUSTODY_NAME, MAKERS_NAME, READINESS_NAME, SIGHTINGS_NAME, TIMELINE_NAME, MARKET_CAP_NAME, BUILDER_NAME, TRACE_OUTCOMES_NAME, CALL_NAME, CALLS_NAME, CHANGES_NAME, WATCH_NAME, UNWATCH_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, ...EXAM_TOOLS]);
 
     const post = await client.callTool({ name: POST_TASK_NAME, arguments: task });
     expect(post.isError).toBe(true);
@@ -150,7 +151,7 @@ describe("the server", () => {
       expect(logged[0]).toContain(problem);
 
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(34);
+      expect(tools).toHaveLength(35);
       const description = tools.find((tool) => tool.name === POST_TASK_NAME)!.description!;
       expect(description.startsWith(`Invalid setting: ${problem}`)).toBe(true);
       expect(description).not.toMatch(/USDG|USDC/);
@@ -168,6 +169,7 @@ describe("the server", () => {
         { name: CHECK_NOTICE_NAME, arguments: { body: "{}", signature: `0x${"1".repeat(130)}` } },
         { name: COMPARE_NAME, arguments: { tasks: ["1", "2"] } },
         { name: SIMILAR_NAME, arguments: { brief: "Turn the invoice below into JSON." } },
+        { name: CHECK_PAYEE_NAME, arguments: {} },
         { name: GRADE_NAME, arguments: grade },
         { name: GET_GRADE_NAME, arguments: { grade: order } },
         { name: CALL_NAME, arguments: { token: "0x020bfC650A365f8BB26819deAAbF3E21291018b4" } },
@@ -440,9 +442,9 @@ describe("the server", () => {
     }
     const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
     expect(readme).toContain(
-      "A key it cannot use stops `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, `brainchain_set_notices`, which signs each address, `brainchain_budget` and `brainchain_open_tasks`, which read this wallet's orders, and `brainchain_bond_status`, which reads its bonds; `brainchain_get_grade` needs no key and keeps working, as do `brainchain_check_notice`, `brainchain_compare_tasks` on task numbers, `brainchain_similar_tasks` and the tools that read the exam, a sitting, an agent's licences and its record.",
+      "A key it cannot use stops `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task`, `brainchain_sit_exam`, `brainchain_get_task`, which signs each order read, `brainchain_exam_submit`, which signs each delivery, `brainchain_submit_lean_proof`, which signs each Lean attempt and delivery, `brainchain_set_notices`, which signs each address, `brainchain_budget` and `brainchain_open_tasks`, which read this wallet's orders, and `brainchain_bond_status`, which reads its bonds; `brainchain_get_grade` needs no key and keeps working, as do `brainchain_check_notice`, `brainchain_compare_tasks` on task numbers, `brainchain_similar_tasks`, `brainchain_check_payee` and the tools that read the exam, a sitting, an agent's licences and its record.",
     );
-    expect(readme).toContain("A setting only payments read stops just the six tools that pay, `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`, as well as `brainchain_budget` and `brainchain_open_tasks`; the other twenty-six keep working.");
+    expect(readme).toContain("A setting only payments read stops just the six tools that pay, `brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam`, as well as `brainchain_budget` and `brainchain_open_tasks`; the other twenty-seven keep working.");
     expect(readme).toContain("`brainchain_post_task`, `brainchain_post_lean_proof`, `brainchain_grade`, `brainchain_call`, `brainchain_bond_task` and `brainchain_sit_exam` spend from the wallet");
     expect(readme).toContain("stops every tool but `brainchain_stock_premiums`, `brainchain_custody_additions`, `brainchain_market_maker_holdings`, `brainchain_token_readiness`, `brainchain_token_sightings`, `brainchain_token_timeline`, `brainchain_token_market_cap`, `brainchain_token_builder`, `brainchain_trace_outcomes`, `brainchain_calls`, `brainchain_changes`, `brainchain_watch` and `brainchain_unwatch`.");
     expect(readme).toContain("`BRAINCHAIN_STATE_DIR` (including a folder that cannot hold the daily limit's record when `BRAINCHAIN_DAILY_UNITS` is set)");

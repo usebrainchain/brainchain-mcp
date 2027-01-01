@@ -16,6 +16,7 @@ const GRADE = `0x${"ab".repeat(32)}`;
 const KEYLESS = [
   "brainchain_check_notice",
   "brainchain_compare_tasks",
+  "brainchain_check_payee",
   "brainchain_get_grade",
   "brainchain_stock_premiums",
   "brainchain_custody_additions",

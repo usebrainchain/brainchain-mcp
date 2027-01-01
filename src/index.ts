@@ -65,6 +65,9 @@ Usage:
                                  them before they pay. See brainchain-mcp budget --help.
   brainchain-mcp purchases       Sign a list of what an agent may buy, and check which of its payments the list covers.
                                  See brainchain-mcp purchases --help.
+  brainchain-mcp payee [<payment request>]
+                                 Check that a payment request names BrainChain's wallets, against the DNS records of its
+                                 domain and the list its service signs. Needs no key. See brainchain-mcp payee --help.
   brainchain-mcp watch           Watch public sources for changes about Robinhood Chain tokens, keep them in a log
                                  and serve them to brainchain_changes. See brainchain-mcp watch --help.
   brainchain-mcp solve [<problem> <file>]
@@ -176,14 +179,19 @@ if (purchases && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(purchases.PURCHASES_USAGE);
   process.exit(0);
 }
+const payee = command === "payee" ? await import("./payee.js") : undefined;
+if (payee && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(payee.PAYEE_USAGE);
+  process.exit(0);
+}
 if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire", "budget", "purchases"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire", "budget", "purchases", "payee"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || command === "statement" || again ? 4 : 3];
-if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && command !== "budget" && command !== "purchases" && extra !== undefined) {
+if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && command !== "budget" && command !== "purchases" && command !== "payee" && extra !== undefined) {
   fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "statement" ? "statement takes one order id" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
 }
 
@@ -226,6 +234,10 @@ if (command === undefined) {
   process.exitCode = await purchases
     .runPurchases(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
     .catch((error: unknown) => fail(error instanceof purchases.PurchasesUsageError ? `${error.message}\n\n${purchases.PURCHASES_USAGE}` : error instanceof Error ? error.message : String(error)));
+} else if (payee) {
+  process.exitCode = await payee
+    .runPayee(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
+    .catch((error: unknown) => (console.error(error instanceof payee.PayeeUsageError ? `${error.message}\n\n${payee.PAYEE_USAGE}` : error instanceof Error ? error.message : String(error)), 2));
 } else if (budget) {
   await budget
     .runKeeper(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })

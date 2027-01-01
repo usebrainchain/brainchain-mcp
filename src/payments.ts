@@ -24,6 +24,7 @@ const DAILY_REASON = "daily limit";
 const NAMED_REASON = "named budget";
 const SHARED_REASON = "shared budget";
 const UNAPPROVED = "not approved";
+const STRANGER = "another payee";
 /** A result longer than this is cut, with a link to the rest. */
 export const RESULT_LIMIT = 20_000;
 /** The token calls this server makes, for Permit2's allowance on a payment and the registry's on a bond. */
@@ -106,6 +107,8 @@ export interface DeskOptions {
   refunded?: (tx: `0x${string}`) => Promise<bigint>;
   /** All that a transaction on the payment chain moved from the paying wallet to the desk, read as `refunded` is. */
   charged?: (tx: `0x${string}`) => Promise<bigint>;
+  /** Why the wallet about to be paid must not be, when BrainChain publishes another. */
+  stranger?: (network: string, payTo: string) => Promise<string | undefined>;
   /** Whether a payment that carries this number was taken from the paying wallet; throws when it cannot be read. */
   used?: (number: `0x${string}`) => Promise<boolean>;
   postTimeoutMs?: number;
@@ -713,6 +716,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // the first await, so no other call can pass the check in between.
     client.onBeforePaymentCreation(async ({ selectedRequirements }) => {
       if (cancel?.aborted) return { abort: true, reason: CANCELLED };
+      payment.stranger = await options.stranger?.(selectedRequirements.network, selectedRequirements.payTo);
+      if (payment.stranger) return { abort: true, reason: STRANGER };
       const approved = await gate?.take(payment.buys.kind, payment.buys.title, BigInt(selectedRequirements.amount));
       if (typeof approved === "string") {
         payment.unapproved = `${approved} Nothing was charged. Ask your owner to approve it; do not change the title to match another purchase.`;
@@ -809,7 +814,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
         await unreserve(payment);
         throw new Error(withdrawn);
       }
-      const why = payment.unapproved ?? (await explainUnsigned(kind, error, payment.refused));
+      const why = payment.stranger ?? payment.unapproved ?? (await explainUnsigned(kind, error, payment.refused));
       throw /Payment creation aborted: |rejected by spendControls/.test(firstLine(error)) ? new PaymentRefused(why) : new Error(why);
     } finally {
       cancel?.removeEventListener("abort", stop);
@@ -1055,7 +1060,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       // No payment was signed, so nothing can have been charged. This is BrainChain turning the request away before
       // the desk asked for payment, such as a wallet that does not hold the id, and its reason is passed on.
       await unreserve(payment);
-      if (answer instanceof Error) throw new Error(payment.unapproved ?? (await explainUnsigned("exam", answer, payment.refused)));
+      if (answer instanceof Error) throw new Error(payment.stranger ?? payment.unapproved ?? (await explainUnsigned("exam", answer, payment.refused)));
       const reply = (await until(limit.signal, jsonObject(answer)).catch(() => undefined)) ?? {};
       if (answer.ok) throw new Error(`The desk at ${config.desk} answered ${answer.status} without asking for payment, so no sitting was opened. Check BRAINCHAIN_DESK_URL. Nothing was charged.`);
       const said = typeof reply.error === "string" ? reply.error.trim() : "";
@@ -1516,6 +1521,8 @@ interface Payment {
   header?: [string, string];
   /** The purchase on the owner's list it is for, when the server pays only for those. */
   purchase?: Purchase;
+  /** Why the wallet it would go to is not BrainChain's. */
+  stranger?: string;
   /** Why the owner's list does not cover it. */
   unapproved?: string;
   /** Why every term the desk offered was turned down, when all were. */

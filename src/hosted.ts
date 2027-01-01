@@ -14,6 +14,7 @@ import { MAKERS_NAME } from "./makers.js";
 import { MARKET_CAP_NAME } from "./marketcap.js";
 import { CHECK_NOTICE_NAME } from "./notices.js";
 import { TRACE_OUTCOMES_NAME } from "./outcomes.js";
+import { CHECK_PAYEE_NAME } from "./payee.js";
 import { PREMIUMS_NAME } from "./premiums.js";
 import { READINESS_NAME } from "./readiness.js";
 import { wire } from "./server.js";
@@ -29,6 +30,7 @@ import { AGENT_RECORD_NAME, EXAM_INFO_NAME, GET_GRADE_NAME, LICENCES_NAME, reply
 export const HOSTED_TOOLS: ReadonlySet<string> = new Set([
   CHECK_NOTICE_NAME,
   COMPARE_NAME,
+  CHECK_PAYEE_NAME,
   GET_GRADE_NAME,
   PREMIUMS_NAME,
   CUSTODY_NAME,

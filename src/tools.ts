@@ -25,6 +25,7 @@ import { OPEN_NAME, openTasksTool } from "./orders.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL, traceOutcomes, traceQuery } from "./outcomes.js";
 import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
 import { partsInput, refuseMissing, withParts } from "./parts.js";
+import { CHECK_PAYEE_NAME, CHECK_PAYEE_TOOL, MAX_REQUEST, offersIn, payeeCheck, payeeOf, type PayeeReader } from "./payee.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
 import { MIN_BOND, MISSED_TO } from "./shipped.js";
@@ -985,6 +986,8 @@ export interface Readers {
   compare(tasks: TaskRef[]): Promise<Comparison>;
   /** How past tasks of a draft's kind ended. */
   similar(title: string, brief: string): Promise<unknown>;
+  /** BrainChain's wallets, as its domain and its service name them. */
+  payee: Pick<PayeeReader, "compare" | "asked">;
 }
 
 let published: ReturnType<typeof datasetReader> | undefined;
@@ -1006,6 +1009,7 @@ const READERS: Readers = {
   checkNotice: (body, signature) => checkNotice(resolveConfig({}), body, signature),
   compare: (tasks) => compareTasks(resolveConfig({}), tasks),
   similar: (title, brief) => similarTasks(resolveConfig({}))(title, brief),
+  payee: { compare: (offers) => payeeCheck(resolveConfig({})).compare(offers), asked: () => payeeCheck(resolveConfig({})).asked() },
   dataset: () => (published ??= datasetReader(undefined)).load(),
   symbols: (symbol) => (published ??= datasetReader(undefined)).symbol(symbol),
   cutOf: async (moment) =>
@@ -1027,7 +1031,7 @@ export async function callTool(
   signal?: AbortSignal,
   proofs?: LeanProofs,
 ): Promise<CallToolResult> {
-  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls, checkNotice, compare, similar } = { ...READERS, ...readers };
+  const { custody, makers, readiness, sightings, listed, timeline, marketCap, builder, changes, watch, unwatch, dataset, cutOf, symbols, calls, checkNotice, compare, similar, payee } = { ...READERS, ...readers };
   const input = (args ?? {}) as Record<string, unknown>;
   const refusal = refused.get(name);
   if (refusal !== undefined) return reply({ error: refusal }, true);
@@ -1096,6 +1100,13 @@ export async function callTool(
       refuseUnknownFields(input, SIMILAR_TOOL.inputSchema);
       const draft = text("brief", input.brief, 32_000);
       return reply(await similar(input.title === undefined ? "" : text("title", input.title, 120), draft));
+    }
+    if (name === CHECK_PAYEE_NAME) {
+      refuseUnknownFields(input, CHECK_PAYEE_TOOL.inputSchema);
+      const { paymentRequired, network, payTo } = input;
+      if (paymentRequired !== undefined && (network !== undefined || payTo !== undefined)) throw new Error("Pass paymentRequired, or network and payTo, not both.");
+      if (paymentRequired !== undefined) return reply(await payee.compare(offersIn(text("paymentRequired", paymentRequired, MAX_REQUEST))));
+      return reply(await payee.compare(network === undefined && payTo === undefined ? await payee.asked() : [payeeOf(network, payTo)]));
     }
     if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {

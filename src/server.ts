@@ -26,6 +26,7 @@ import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap } from "./marketcap.js"
 import { CHECK_NOTICE_NAME, CHECK_NOTICE_TOOL, checkNotice, SET_NOTICES_NAME, setNoticesTool, type NoticeCheck } from "./notices.js";
 import { OPEN_NAME, openTasksTool } from "./orders.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL } from "./outcomes.js";
+import { CHECK_PAYEE_NAME, CHECK_PAYEE_TOOL, ownDesk, payeeCheck, payeeGuard, type PayeeReader, type ReadTxt } from "./payee.js";
 import { createDesk, erc20, firstLine } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL } from "./readiness.js";
@@ -335,6 +336,7 @@ interface Wiring {
   checkNotice: (body: string, signature: string) => Promise<NoticeCheck>;
   compare: (tasks: TaskRef[]) => Promise<Comparison>;
   similar: ReturnType<typeof similarTasks>;
+  payee: PayeeReader;
   refused: Map<string, string>;
 }
 
@@ -360,14 +362,15 @@ function unreadable(problem: string): Wiring {
     checkNotice: refuse,
     compare: refuse,
     similar: refuse,
+    payee: { compare: refuse, asked: refuse, list: refuse },
     refused: new Map(
-      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, BUDGET_NAME, OPEN_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, SET_NOTICES_NAME, CHECK_NOTICE_NAME, COMPARE_NAME, SIMILAR_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
+      [POST_TASK_NAME, POST_LEAN_PROOF_NAME, BUDGET_NAME, OPEN_NAME, SUBMIT_LEAN_PROOF_NAME, GET_TASK_NAME, SET_NOTICES_NAME, CHECK_NOTICE_NAME, COMPARE_NAME, SIMILAR_NAME, CHECK_PAYEE_NAME, GRADE_NAME, GET_GRADE_NAME, CALL_NAME, BOND_TASK_NAME, BOND_STATUS_NAME, EXAM_INFO_NAME, SIT_EXAM_NAME, EXAM_SUBMIT_NAME, EXAM_STATUS_NAME, LICENCES_NAME, AGENT_RECORD_NAME].map((name) => [name, problem]),
     ),
   };
 }
 
 /** A missing key or a bad setting is reported when a tool needs it, so the server always starts and lists its tools. */
-export function deskFor(env: Record<string, string | undefined>, version: string, fetchImpl?: typeof fetch, login?: () => Login | undefined, saved: () => boolean = walletSaved): Wiring {
+export function deskFor(env: Record<string, string | undefined>, version: string, fetchImpl?: typeof fetch, login?: () => Login | undefined, saved: () => boolean = walletSaved, readTxt?: ReadTxt): Wiring {
   const fix = (error: unknown) => `${messageOf(error)} Fix it in this server's environment and restart the server.`;
   let config: Config;
   let paymentProblem: string | undefined;
@@ -401,6 +404,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     }
   };
   const limits = createLimits(config, payer);
+  const payee = payeeCheck(config, fetchImpl, readTxt);
   const desk = createDesk({
     config,
     signer: payer,
@@ -411,6 +415,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     refunded: (tx) => receivedIn(config, payer().address, tx),
     charged: (tx) => chargedIn(config, payer().address, tx),
     used: (number) => numberUsed(config, payer().address, number),
+    ...(ownDesk(config) ? { stranger: payeeGuard(payee) } : {}),
   });
   // What the descriptions promise for a setting that cannot be used: a tool the setting stops answers with it
   // and touches nothing else. A setting only payments read stops the tools that pay, and so does a refused
@@ -458,6 +463,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     checkNotice: (body, signature) => checkNotice(config, body, signature, fetchImpl),
     compare: (tasks) => compareTasks(config, tasks, fetchImpl),
     similar: similarTasks(config, fetchImpl),
+    payee,
     bonds: createBonds({ config, signer: payer, limits }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
     proofs: createLeanProofs({ config, signer: payer, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
@@ -472,6 +478,8 @@ export interface ServerOptions {
   login?: () => Login | undefined;
   /** Whether init's key file exists, for the words a server with no key setting answers with. */
   walletSaved?: () => boolean;
+  /** Reads a name's TXT records; the system's DNS by default. */
+  readTxt?: ReadTxt;
   /** Where a configuration error is reported once at startup; stderr by default, since stdout carries the protocol. */
   log?: (message: string) => void;
 }
@@ -530,7 +538,7 @@ export interface Wired {
  * watcher that serves the hosted endpoint has set its own.
  */
 export function wire(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}, hosted = false): Wired {
-  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, setNoticesTool: setNoticesToolDef, checkNotice: noticeCheck, examTools: examToolList, compare, similar, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved);
+  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, setNoticesTool: setNoticesToolDef, checkNotice: noticeCheck, examTools: examToolList, compare, similar, payee, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved, options.readTxt);
   const problem = typeof terms === "string" ? terms : terms.problem;
   const log = options.log ?? console.error;
   if (problem) log(`brainchain-mcp has an invalid setting: ${problem}`);
@@ -567,6 +575,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     checkNotice: noticeCheck,
     compare,
     similar,
+    payee,
     makers: (token, wallet, moment) => readMakerHoldings(token, wallet, moment, followed),
     timeline: (token, until) => readTokenTimeline(token, until, followed, dataset && (() => dataset.load())),
     // The watcher's pool index saves the market cap its longest search; without a usable watcher it searches the chain alone.
@@ -590,6 +599,7 @@ export function wire(env: Record<string, string | undefined>, version: string, o
     openTasksTool(problem ? invalidSetting(problem) : ""),
     COMPARE_TOOL,
     SIMILAR_TOOL,
+    CHECK_PAYEE_TOOL,
     gradeToolDef,
     GET_GRADE_TOOL,
     PREMIUMS_TOOL,
