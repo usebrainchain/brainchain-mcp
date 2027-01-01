@@ -18,6 +18,8 @@ export interface Limits {
   spent(): bigint;
   /** Counts `amount` against the budget and today's limit; a refusal names which stopped it. */
   take(amount: bigint): Promise<Hold | Refusal>;
+  /** What would refuse `amount` now. It counts nothing: the payment is still taken on its own. */
+  refuses(amount: bigint): Promise<Refusal | undefined>;
   give(hold: Hold): Promise<void>;
   /** What the wallet has signed today under the daily limit; undefined without one, or when its record cannot be read. */
   spentToday(): Promise<bigint | undefined>;
@@ -51,6 +53,12 @@ export function createLimits(config: Config, account: () => { address: string })
         return "daily limit";
       }
       return { amount, reservation };
+    },
+    async refuses(amount) {
+      if (spent + amount > config.budget) return "budget";
+      // A record that cannot be read is left for the payment itself to refuse.
+      const today = await daily()?.spentToday().catch(() => undefined);
+      return today !== undefined && today + amount > config.daily! ? "daily limit" : undefined;
     },
     async give(hold) {
       spent -= hold.amount;

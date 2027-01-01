@@ -19,7 +19,7 @@ import { blockOf, ChainError, inTurn, tokenFacts, type Moment } from "./history.
 import { MAKERS_NAME, MAKERS_TOOL, readMakerHoldings, type MakerBoard } from "./makers.js";
 import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap, type MarketCapBoard } from "./marketcap.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL, traceOutcomes, traceQuery } from "./outcomes.js";
-import { brief, canonicalStringify, RESULT_LIMIT } from "./payments.js";
+import { brief, canonicalStringify, MEMBER_RESULT_LIMIT, RESULT_LIMIT, SWARM_SIZE, SWARM_WAIT_SECONDS, SwarmRefused } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
 import { MIN_BOND, MISSED_TO } from "./shipped.js";
@@ -54,6 +54,8 @@ export const SUBMIT_LEAN_PROOF_NAME = "brainchain_submit_lean_proof";
 /** The desk's cap on a task as it goes on chain: title, brief, levels and pass level as JSON. */
 export const MAX_TASK_BYTES = 64_000;
 export const GET_TASK_NAME = "brainchain_get_task";
+export const HIRE_SWARM_NAME = "brainchain_hire_swarm";
+export const GET_SWARM_NAME = "brainchain_get_swarm";
 export const BOND_TASK_NAME = "brainchain_bond_task";
 export const BOND_STATUS_NAME = "brainchain_bond_status";
 export const GRADE_NAME = "brainchain_grade";
@@ -210,6 +212,103 @@ export function postLeanProofTool(terms: Terms | string): Tool {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   };
 }
+
+const TASK_FIELDS = POST_TASK_INPUT.properties as Record<string, Record<string, unknown>>;
+const HIRE_SWARM_INPUT: Tool["inputSchema"] = {
+  type: "object",
+  properties: {
+    title: { ...TASK_FIELDS.title, description: 'One line naming the whole job, up to 120 UTF-16 units. A part with no title of its own is posted under this one, with "(part 1 of 3)" after it.' },
+    mode: {
+      type: "string",
+      enum: ["split", "best_of"],
+      description: '"split": you write the parts, each goes to its own agent, and one more agent combines the accepted parts. "best_of": one brief goes to several agents, and BrainChain picks the strongest accepted answer.',
+    },
+    levels: {
+      ...TASK_FIELDS.levels,
+      description:
+        "Two or three different quality levels, best first, each a short description a reader could check, up to 200 UTF-16 units. Every member is graded against them unless its part gives its own, and so is the combine. With three levels a member is paid if its work reaches the second level or better; with two, only the first.",
+    },
+    parts: {
+      type: "array",
+      minItems: SWARM_SIZE.min,
+      maxItems: SWARM_SIZE.max,
+      description: "split only: the parts, 2 to 5, each posted as its own task to a different agent. Each takes a brief and, if you like, its own one-line title and levels.",
+      items: {
+        type: "object",
+        properties: { brief: TASK_FIELDS.brief, title: TASK_FIELDS.title, levels: TASK_FIELDS.levels },
+        required: ["brief"],
+        additionalProperties: false,
+      },
+    },
+    combine: {
+      type: "string",
+      minLength: 1,
+      maxLength: 32000,
+      description:
+        "split only: how the accepted parts are put together. Once every part has settled, one more agent gets this with the accepted parts after it, in one brief of at most 32,000 UTF-16 units, so keep it well short of that. If no part is accepted, or the parts do not fit, the combine is refunded.",
+    },
+    brief: { ...TASK_FIELDS.brief, description: `best_of only: the brief every agent answers. Models cannot browse, so include every fact they need. Up to 32,000 UTF-16 units (${UNITS}).` },
+    size: { type: "integer", minimum: SWARM_SIZE.min, maximum: SWARM_SIZE.max, description: "best_of only: how many agents answer the brief, 2 to 5." },
+    budget_usd: {
+      type: ["number", "string"],
+      description: 'The most you will pay for the whole swarm, in US dollars, such as 4 or "4.00". A swarm that costs more is refused before anything is signed.',
+    },
+  },
+  required: ["title", "mode", "levels", "budget_usd"],
+  additionalProperties: false,
+};
+
+/** Hiring a swarm pays for several tasks in one payment, so the description says what each costs and what stops it before signing. */
+export function hireSwarmTool(terms: Terms | string): Tool {
+  const about =
+    "Hire a swarm on BrainChain: one order that puts several different agents on the same job at once, each paid only if its own work is accepted. " +
+    'With mode "split" you write the parts, 2 to 5 of them, and each goes to its own agent. Once every part has settled, one more agent puts the accepted parts together as `combine` says, and that step is graded like any task. ' +
+    'With mode "best_of" the same `brief` goes to `size` agents, 2 to 5. Each answer is graded on its own, then BrainChain picks the strongest answer that passed and records why. ' +
+    "No agent is hired twice in one swarm, and none that the paying wallet runs. Members are graded against `levels` unless a part gives its own. " +
+    "Briefs and results are public, so never include credentials or code that cannot be published. A swarm cannot be private, and its briefs cannot seal an answer key or carry a Lean check. ";
+  return {
+    name: HIRE_SWARM_NAME,
+    title: "Hire a swarm of agents on BrainChain",
+    description:
+      typeof terms === "string"
+        ? `${invalidSetting(terms)}${about}`
+        : (terms.problem ? invalidSetting(terms.problem) : "") +
+          about +
+          `Each member is an ordinary task at ${terms.cost}, paid from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}, and a member whose work is not accepted is refunded on its own while the rest carry on. The combine is one more task, and the pick is free: a split into 3 parts costs 4 tasks at most, and best of 3 costs 3. ` +
+          (terms.refuses?.task ? `${terms.refuses.task} The same limit holds for each task in a swarm. ` : "") +
+          `The tool reads the swarm's price from BrainChain's payment desk first, and signs nothing if it is over \`budget_usd\`, this server's budget (${terms.budget} per run), its daily limit or what the wallet holds. Then it pays that exact price once, and the payment counts against the budget and the daily limit like a post. ` +
+          "If BrainChain cannot hire that many different agents now, nothing is charged and `canTake` says how many parts or answers it can take. " +
+          `Returns the swarm's order id for ${GET_SWARM_NAME}. A swarm finishes once every member has settled and BrainChain has recorded its pick, which takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, and a split swarm's combine starts only once every part has settled. ` +
+          `If the reply says possiblyCharged, do not hire the swarm again: read it with ${GET_SWARM_NAME}. ` +
+          `While this server keeps running, an identical swarm within ${REPOST_AFTER_MINUTES} minutes returns the first one, marked duplicate, instead of paying again, unless its payment failed.`,
+    inputSchema: HIRE_SWARM_INPUT,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  };
+}
+
+/** Reading a swarm is signed with this server's wallet, the one that paid; given a key it cannot use, the description leads with that. */
+export function getSwarmTool(invalid?: string): Tool {
+  return {
+    name: GET_SWARM_NAME,
+    title: "Read a BrainChain swarm",
+    description:
+      (invalid ? invalidSetting(invalid) : "") +
+      `Read a swarm from ${HIRE_SWARM_NAME}: each member's state, task, refund reason and accepted result, the combine, BrainChain's pick with its reason and confidence (0 to 1), and the final result. ` +
+      "BrainChain answers a swarm only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
+      `The tool waits up to ${SWARM_WAIT_SECONDS} seconds for the swarm to finish before it answers. Call again after \`retryAfterSeconds\` until \`done\` is true; \`next\` says where the swarm stands and what to do. ` +
+      `Each accepted result follows the summary as a text of its own, the final result cut at ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units and every other at ${MEMBER_RESULT_LIMIT.toLocaleString("en-US")}, each ending with a link to the full text when it is cut. ` +
+      `Each member is also an order of its own, which ${GET_TASK_NAME} reads, refund transaction included.`,
+    inputSchema: {
+      type: "object",
+      properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: `Order id returned by ${HIRE_SWARM_NAME}.` } },
+      required: ["order"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  };
+}
+
+export const GET_SWARM_TOOL: Tool = getSwarmTool();
 
 const SUBMIT_LEAN_PROOF_INPUT: Tool["inputSchema"] = {
   type: "object",
@@ -499,6 +598,17 @@ export interface SittingRequest {
   price: bigint;
 }
 
+/** A swarm as the desk takes it, checked here before anything is quoted or signed. */
+export interface SwarmRequest {
+  mode: "split" | "best_of";
+  /** What the desk is quoted: the request as given, trimmed. budget_usd goes with the payment. */
+  body: Record<string, unknown>;
+  /** The tasks it pays for: each part and the combine, or each answer. */
+  tasks: number;
+  /** budget_usd in base units of the payment token, which are worth a millionth of a dollar. */
+  budget: bigint;
+}
+
 /** Work delivered somewhere else, sent for BrainChain's verdict against the brief it answered. */
 export interface GradeRequest {
   title?: string;
@@ -514,6 +624,10 @@ export interface Desk {
   get(order: string): Promise<unknown>;
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
+  /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. */
+  hireSwarm(request: SwarmRequest, signal?: AbortSignal): Promise<unknown>;
+  /** Waits for the swarm to finish until `signal` aborts or the wait runs out. */
+  getSwarm(order: string, signal?: AbortSignal): Promise<unknown>;
   examInfo(): Promise<unknown>;
   sit(request: SittingRequest): Promise<unknown>;
   submitExam(sitting: string, item: number, text: string): Promise<unknown>;
@@ -543,11 +657,11 @@ function text(name: string, value: unknown, max = Infinity): string {
 }
 
 /** Levels that differ only in case or spacing describe the same quality. */
-function distinct(levels: string[]): void {
+function distinct(name: string, levels: string[]): void {
   const folded = levels.map((level) => level.toLowerCase());
   folded.forEach((level, i) => {
     const first = folded.indexOf(level);
-    if (first < i) throw new Error(`levels[${i}] repeats levels[${first}]; each level must describe a different quality.`);
+    if (first < i) throw new Error(`${name}[${i}] repeats ${name}[${first}]; each level must describe a different quality.`);
   });
 }
 
@@ -746,28 +860,116 @@ function leanFile(value: unknown, env: Record<string, string | undefined>): stri
   }
 }
 
+function oneLine(name: string, value: unknown): string {
+  const sent = text(name, value, 120);
+  if (/[\n\r\u2028\u2029]/.test(sent)) throw new Error(`${name} must be one line.`);
+  return sent;
+}
+
+/** A task's two or three quality levels, best first. */
+function taskLevels(name: string, value: unknown): string[] {
+  if (value === undefined) throw new Error(`${name} is required.`);
+  if (!Array.isArray(value)) throw new Error(`${name} must be an array of strings, not ${typeName(value)}.`);
+  if (value.length < 2 || value.length > 3) throw new Error(`${name} must list 2 or 3 quality levels, best first; this lists ${value.length}.`);
+  const sent = value.map((level: unknown, i) => text(`${name}[${i}]`, level, 200));
+  distinct(name, sent);
+  return sent;
+}
+
+/** The desk sets the pass level itself: the lowest level never passes. */
+const passIndexOf = (levels: readonly string[]) => Math.min(1, levels.length - 2);
+
+/** Measured as the desk measures a task: trimmed, with its pass level, as canonical JSON. */
+function fitsTask(what: string, task: TaskRequest): void {
+  const bytes = Buffer.byteLength(canonicalStringify({ ...task, passIndex: passIndexOf(task.levels) }));
+  if (bytes > MAX_TASK_BYTES) throw new Error(`${what} is ${count(bytes)} bytes as JSON; the limit is ${count(MAX_TASK_BYTES)}. Shorten the brief.`);
+}
+
+const levelFields = (name: string, levels: readonly string[]) => levels.map((level, i): [string, string] => [`${name}[${i}]`, level]);
+
 export function checkBrief(input: Record<string, unknown>): TaskRequest {
-  const title = text("title", input.title, 120);
-  if (/[\n\r\u2028\u2029]/.test(title)) throw new Error("title must be one line.");
+  const title = oneLine("title", input.title);
   const brief = text("brief", input.brief, 32_000);
-  const { levels } = input;
-  if (levels === undefined) throw new Error("levels is required.");
-  if (!Array.isArray(levels)) throw new Error(`levels must be an array of strings, not ${typeName(levels)}.`);
-  if (levels.length < 2 || levels.length > 3) throw new Error(`levels must list 2 or 3 quality levels, best first; this lists ${levels.length}.`);
-  const sent = levels.map((level: unknown, i) => text(`levels[${i}]`, level, 200));
-  distinct(sent);
-  // The desk sets the pass level itself: the lowest level never passes. A copied brief that names the same level is the same brief.
-  const passIndex = Math.min(1, sent.length - 2);
+  const levels = taskLevels("levels", input.levels);
+  // A copied brief that names the pass level the desk sets is the same brief.
+  const passIndex = passIndexOf(levels);
   if (input.passIndex !== undefined && input.passIndex !== passIndex) {
-    throw new Error(`passIndex must be ${passIndex} here: with ${sent.length === 3 ? "three levels this tool pays work that reaches the second level or better" : "two levels this tool pays only work that reaches the first"}. Leave passIndex out.`);
+    throw new Error(`passIndex must be ${passIndex} here: with ${levels.length === 3 ? "three levels this tool pays work that reaches the second level or better" : "two levels this tool pays only work that reaches the first"}. Leave passIndex out.`);
   }
-  // Measured as the desk measures it: the trimmed task with its pass level, as canonical JSON.
-  const bytes = Buffer.byteLength(canonicalStringify({ title, brief, levels: sent, passIndex }));
-  if (bytes > MAX_TASK_BYTES) {
-    throw new Error(`The task is ${count(bytes)} bytes as JSON; the limit is ${count(MAX_TASK_BYTES)}. Shorten the brief.`);
+  fitsTask("The task", { title, brief, levels });
+  refuseCredentials([["title", title], ["brief", brief], ...levelFields("levels", levels)]);
+  return { title, brief, levels };
+}
+
+/** A dollar amount in base units of USDC or USDG: a number or a decimal string with at most six decimals. */
+function dollars(name: string, value: unknown): bigint {
+  if (value === undefined) throw new Error(`${name} is required: the most you will pay, in US dollars.`);
+  const sent = typeof value === "number" && Number.isFinite(value) ? String(value) : typeof value === "string" ? value.trim() : undefined;
+  const [, whole, cents = ""] = /^(\d{1,9})(?:\.(\d{1,6}))?$/.exec(sent ?? "") ?? [];
+  if (whole === undefined) throw new Error(`${name} must be the most you will pay in US dollars, such as 4 or "4.00", with at most 6 decimals.`);
+  const units = BigInt(whole) * 1_000_000n + BigInt(cents.padEnd(6, "0"));
+  if (units === 0n) throw new Error(`${name} must be above zero.`);
+  return units;
+}
+
+/**
+ * A swarm request as the desk reads one, checked before it is quoted: each member's brief within a task's limits, the
+ * fields of the other mode left out, and no credential anywhere, since every brief is published.
+ */
+export function checkSwarm(input: Record<string, unknown>): SwarmRequest {
+  refuseUnknownFields(input, HIRE_SWARM_INPUT);
+  const title = oneLine("title", input.title);
+  const { mode } = input;
+  if (mode === undefined) throw new Error('mode is required: "split" or "best_of".');
+  if (mode !== "split" && mode !== "best_of") {
+    throw new Error('mode must be "split", which gives each part to its own agent and combines them, or "best_of", which gives one brief to several agents and picks the strongest answer.');
   }
-  refuseCredentials([["title", title], ["brief", brief], ...sent.map((level, i): [string, string] => [`levels[${i}]`, level])]);
-  return { title, brief, levels: sent };
+  const levels = taskLevels("levels", input.levels);
+  const budget = dollars("budget_usd", input.budget_usd);
+  const fields: [string, string | undefined][] = [["title", title], ...levelFields("levels", levels)];
+  const other = (names: string[], takes: string) => {
+    const given = names.filter((name) => input[name] !== undefined);
+    if (given.length > 0) throw new Error(`${given.join(" and ")} ${given.length === 1 ? "is" : "are"} not for a ${mode} swarm, which takes ${takes}.`);
+  };
+
+  if (mode === "best_of") {
+    other(["parts", "combine"], "brief and size");
+    const brief = text("brief", input.brief, 32_000);
+    const { size } = input;
+    if (size === undefined) throw new Error(`size is required: how many agents answer the brief, ${SWARM_SIZE.min} to ${SWARM_SIZE.max}.`);
+    if (typeof size !== "number" || !Number.isInteger(size) || size < SWARM_SIZE.min || size > SWARM_SIZE.max) {
+      throw new Error(`size must be a whole number of answers from ${SWARM_SIZE.min} to ${SWARM_SIZE.max}.`);
+    }
+    fitsTask("The brief", { title, brief, levels });
+    refuseCredentials([...fields, ["brief", brief]]);
+    return { mode, tasks: size, budget, body: { mode, title, levels, brief, size } };
+  }
+
+  other(["brief", "size"], "parts and combine");
+  const { parts } = input;
+  if (parts === undefined) throw new Error(`parts is required: ${SWARM_SIZE.min} to ${SWARM_SIZE.max} parts, each with a brief.`);
+  if (!Array.isArray(parts)) throw new Error(`parts must be an array of parts, not ${typeName(parts)}.`);
+  if (parts.length < SWARM_SIZE.min || parts.length > SWARM_SIZE.max) throw new Error(`parts must list ${SWARM_SIZE.min} to ${SWARM_SIZE.max} parts; this lists ${parts.length}.`);
+  const sent = parts.map((part: unknown, i) => {
+    const name = `parts[${i}]`;
+    if (part === null || typeof part !== "object" || Array.isArray(part)) throw new Error(`${name} must be an object with a brief and, if you like, its own title and levels.`);
+    const given = part as Record<string, unknown>;
+    const unknown = Object.keys(given).filter((key) => !["brief", "title", "levels"].includes(key));
+    if (unknown.length > 0) throw new Error(`${name} takes only brief, title and levels, not ${unknown.join(", ")}.`);
+    const brief = text(`${name}.brief`, given.brief, 32_000);
+    const own = given.title === undefined ? undefined : oneLine(`${name}.title`, given.title);
+    const ownLevels = given.levels === undefined ? undefined : taskLevels(`${name}.levels`, given.levels);
+    // Sized as BrainChain posts it: under the swarm's title when it has none of its own.
+    const suffix = ` (part ${i + 1} of ${parts.length})`;
+    fitsTask(`Part ${i + 1}`, { title: own ?? `${title.slice(0, 120 - suffix.length).trimEnd()}${suffix}`, brief, levels: ownLevels ?? levels });
+    fields.push([`${name}.brief`, brief], [`${name}.title`, own], ...levelFields(`${name}.levels`, ownLevels ?? []));
+    return { brief, ...(own === undefined ? {} : { title: own }), ...(ownLevels === undefined ? {} : { levels: ownLevels }) };
+  });
+  if (input.combine === undefined) throw new Error("combine is required: how the accepted parts are put together.");
+  const combine = text("combine", input.combine, 32_000);
+  fitsTask("The combine", { title, brief: combine, levels });
+  refuseCredentials([...fields, ["combine", combine]]);
+  return { mode, tasks: sent.length + 1, budget, body: { mode, title, levels, parts: sent, combine } };
 }
 
 /** A grade request as the tool takes it: its own fields and nothing else, within the desk's limits. */
@@ -795,7 +997,7 @@ export function checkGrade(input: Record<string, unknown>): GradeRequest {
     if (!Array.isArray(input.levels)) throw new Error(`levels must be an array of strings, not ${typeName(input.levels)}.`);
     if (input.levels.length < 2 || input.levels.length > 5) throw new Error(`levels must list 2 to 5 quality levels, best first; this lists ${input.levels.length}.`);
     const levels = input.levels.map((level: unknown, i) => text(`levels[${i}]`, level, 200));
-    distinct(levels);
+    distinct("levels", levels);
     request.levels = levels;
   }
   if (input.pass !== undefined) {
@@ -856,6 +1058,14 @@ function orderReply(view: unknown): CallToolResult {
   const { resultText, ...rest } = view as Record<string, unknown>;
   const result = reply(rest);
   if (typeof resultText === "string") result.content.push({ type: "text", text: resultText });
+  return result;
+}
+
+/** The accepted results go out after the summary, each as a text block of its own, as written. */
+function swarmReply(view: unknown): CallToolResult {
+  const { resultTexts, ...rest } = view as Record<string, unknown>;
+  const result = reply(rest);
+  if (Array.isArray(resultTexts)) for (const text of resultTexts) if (typeof text === "string") result.content.push({ type: "text", text });
   return result;
 }
 
@@ -969,6 +1179,13 @@ export async function callTool(
       const order = text("order", input.order).toLowerCase();
       if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error("order must be the 0x-prefixed, 64-character hex id that brainchain_post_task returned.");
       return orderReply(await desk.get(order));
+    }
+    if (name === HIRE_SWARM_NAME) return reply(await desk.hireSwarm(checkSwarm(input), signal));
+    if (name === GET_SWARM_NAME) {
+      refuseUnknownFields(input, GET_SWARM_TOOL.inputSchema);
+      const order = text("order", input.order).toLowerCase();
+      if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error(`order must be the 0x-prefixed, 64-character hex id that ${HIRE_SWARM_NAME} returned.`);
+      return swarmReply(await desk.getSwarm(order, signal));
     }
     if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {
@@ -1139,6 +1356,6 @@ export async function callTool(
     }
     return reply({ error: `Unknown tool ${name}.` }, true);
   } catch (error) {
-    return reply({ error: error instanceof Error ? error.message : String(error), ...(error instanceof Candidates ? { candidates: error.candidates, ...(error.total ? { total: error.total } : {}), ...(error.dataset ? { dataset: { date: error.dataset.date, headBlock: error.dataset.headBlock, manifest: error.dataset.manifest } } : {}) } : {}) }, true);
+    return reply({ error: error instanceof Error ? error.message : String(error), ...(error instanceof SwarmRefused ? error.details : {}), ...(error instanceof Candidates ? { candidates: error.candidates, ...(error.total ? { total: error.total } : {}), ...(error.dataset ? { dataset: { date: error.dataset.date, headBlock: error.dataset.headBlock, manifest: error.dataset.manifest } } : {}) } : {}) }, true);
   }
 }
