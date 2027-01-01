@@ -512,6 +512,30 @@ describe("reading a swarm", () => {
     expect(asked).toBeGreaterThan(2);
   });
 
+  it("fetches each accepted result once however often the swarm is read, keeping the twelve read last", async () => {
+    const url = (n: number) => `${config.desk}/records/r${n}`;
+    const records = Object.fromEntries(Array.from({ length: 15 }, (_, n) => [url(n), `Result ${n}`]));
+    // Three views of five accepted results each, then the first again.
+    const view = (k: number) => ({ state: "done", members: [0, 1, 2, 3, 4].map((i) => member(i, "paid-out", { ...accepted, result: url(k * 5 + i) })) });
+    const mock = swarmDesk({ view: (_swarm, read) => view(read % 3), records });
+    const fetched: string[] = [];
+    const d = desk(((input: RequestInfo | URL, init?: RequestInit) => {
+      const address = input instanceof Request ? input.url : String(input);
+      if (address.includes("/records/")) fetched.push(address);
+      return mock.fetchImpl(input, init);
+    }) as typeof fetch);
+    const { order } = (await d.hireSwarm(checkSwarm(bestOf))) as { order: string };
+
+    const reads: string[][] = [];
+    for (let i = 0; i < 4; i++) reads.push(text(await callTool(d, GET_SWARM_NAME, { order })));
+    expect(reads[0]!.slice(1)).toEqual([0, 1, 2, 3, 4].map((i) => `Answer ${i + 1} of 5 (task ${40 + i}, accepted)\n\nResult ${i}`));
+    expect(reads[3]).toEqual(reads[0]);
+    // Fifteen results, then three of the first five again: the twelve kept are the ten read since and two of those five.
+    expect(fetched).toHaveLength(18);
+    expect(new Set(fetched).size).toBe(15);
+    expect(fetched.slice(15).every((address) => [0, 1, 2, 3, 4].map(url).includes(address))).toBe(true);
+  });
+
   it("reads a split's combine as its final result", async () => {
     const parts = [0, 1, 2].map((i) => ({ ...member(i, "paid-out", { ...accepted, result: record(i) }), role: "part", title: `Part ${i + 1}` }));
     const combine = { ...member(3, "paid-out", { ...accepted, result: record(3) }), role: "combine", title: split.title };

@@ -997,17 +997,33 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     return { ...view, ...guidance(view, config) };
   }
 
+  /** Results already fetched, by URL, least recently read first. A record never changes, so a swarm read again does not fetch its results again. */
+  const records = new Map<string, { text: string; cut: boolean }>();
+
   /**
    * An accepted result's text, cut at `limit` UTF-16 units with a link to the rest. Results are served by the desk
    * itself; anything else is left as a link. The fetch ends when `signal` aborts.
    */
   async function resultOf(url: string, limit: number, signal?: AbortSignal): Promise<{ resultText?: string; resultError?: string }> {
     if (!url.startsWith(`${config.desk}/records/`)) return {};
+    let record = records.get(url);
+    records.delete(url);
     try {
-      const deadline = AbortSignal.timeout(20_000);
-      const response = await fetchImpl(url, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
-      if (!response.ok) return { resultError: `The result could not be fetched (HTTP ${response.status}); it is at ${url}.` };
-      const { text, cut } = await capped(response);
+      if (!record) {
+        const deadline = AbortSignal.timeout(20_000);
+        const response = await fetchImpl(url, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
+        if (!response.ok) return { resultError: `The result could not be fetched (HTTP ${response.status}); it is at ${url}.` };
+        record = await capped(response);
+      }
+      records.set(url, record);
+      let kept = 0;
+      for (const each of records.values()) kept += each.text.length;
+      for (const [key, each] of records) {
+        if (records.size <= RECORDS_KEPT.count && kept <= RECORDS_KEPT.units) break;
+        records.delete(key);
+        kept -= each.text.length;
+      }
+      const { text, cut } = record;
       if (text.length <= limit && !cut) return { resultText: text };
       return { resultText: `${text.slice(0, limit)}\n\n[Cut at ${limit.toLocaleString("en-US")} of ${cut ? "more than " : ""}${text.length.toLocaleString("en-US")} UTF-16 units. The full result is at ${url}.]` };
     } catch (error) {
@@ -1590,6 +1606,8 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
 }
 
 const SWARM_POLL_MS = 10_000;
+/** How many fetched results are kept, and their length in all: two swarms' worth, and about 8 MB of text. */
+const RECORDS_KEPT = { count: 12, units: 8_000_000 } as const;
 
 /** Whether BrainChain accepted a member's work: null until it is graded. */
 function acceptedOf(member: Record<string, unknown>): boolean | null {
