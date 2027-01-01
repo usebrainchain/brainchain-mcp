@@ -1,6 +1,6 @@
 import { recoverMessageAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { resolveConfig } from "./config.js";
 import { createDesk, orderIdOf, PaymentRefused, swarmGuidance } from "./payments.js";
@@ -449,6 +449,30 @@ describe("reading a swarm", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(read).toMatchObject({ order, state: "paid", done: false });
     expect(mock.reads).toHaveLength(4);
+  });
+
+  it("stops waiting, and the read in flight, once the call is cancelled", async () => {
+    const order = `0x${"ab".repeat(32)}`;
+    const mock = swarmDesk({ view: () => ({ state: "running" }) });
+    mock.swarms.set(order, { id: order, body: {}, tasks: 3, state: "running", payer: signer.address });
+    let gets = 0;
+    let hung: AbortSignal | undefined;
+    const d = desk(((input: RequestInfo | URL, init?: RequestInit) => {
+      if (gets++ === 0) return mock.fetchImpl(input, init);
+      // The second read hangs until its signal aborts.
+      const signal = init!.signal!;
+      hung = signal;
+      return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }) as typeof fetch);
+    const cancel = new AbortController();
+    const reading = d.getSwarm(order, 60, cancel.signal);
+    await vi.waitFor(() => expect(hung).toBeDefined());
+    const cancelled = Date.now();
+    cancel.abort();
+    await reading;
+    expect(Date.now() - cancelled).toBeLessThan(1_000);
+    expect(hung!.aborted).toBe(true);
+    expect(gets).toBe(2);
   });
 
   it("reads a split's combine as its final result", async () => {

@@ -999,12 +999,13 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
 
   /**
    * An accepted result's text, cut at `limit` UTF-16 units with a link to the rest. Results are served by the desk
-   * itself; anything else is left as a link.
+   * itself; anything else is left as a link. The fetch ends when `signal` aborts.
    */
-  async function resultOf(url: string, limit: number): Promise<{ resultText?: string; resultError?: string }> {
+  async function resultOf(url: string, limit: number, signal?: AbortSignal): Promise<{ resultText?: string; resultError?: string }> {
     if (!url.startsWith(`${config.desk}/records/`)) return {};
     try {
-      const response = await fetchImpl(url, { signal: AbortSignal.timeout(20_000) });
+      const deadline = AbortSignal.timeout(20_000);
+      const response = await fetchImpl(url, { signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
       if (!response.ok) return { resultError: `The result could not be fetched (HTTP ${response.status}); it is at ${url}.` };
       const { text, cut } = await capped(response);
       if (text.length <= limit && !cut) return { resultText: text };
@@ -1240,22 +1241,23 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const waiting = signal ?? new AbortController().signal;
     let first: { state: unknown } | undefined;
     for (;;) {
-      const read = await readSwarm(id, headers);
+      const read = await readSwarm(id, headers, waiting);
       if (!("view" in read)) return read.reply;
       const { state } = read.view;
       first ??= { state };
       const left = stopAt - Date.now();
       // A wait is for a change that is close, such as a payment settling, so any new state ends it.
       const changed = state !== first.state || state === "done" || state === "failed";
-      if (changed || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) return finishSwarm(id, read.view);
+      if (changed || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) return finishSwarm(id, read.view, waiting);
     }
   }
 
-  async function readSwarm(id: string, headers: Record<string, string>): Promise<{ view: Record<string, unknown> } | { reply: Record<string, unknown> }> {
+  /** One read of a swarm, which ends when `signal` aborts. */
+  async function readSwarm(id: string, headers: Record<string, string>, signal: AbortSignal): Promise<{ view: Record<string, unknown> } | { reply: Record<string, unknown> }> {
     const later = (error: string, next: string, retryAfterSeconds: number) => ({ reply: { order: id, error, done: false, next, retryAfterSeconds } });
     let response: Response;
     try {
-      response = await fetchImpl(`${route.swarm}/${id}`, { headers, signal: AbortSignal.timeout(20_000) });
+      response = await fetchImpl(`${route.swarm}/${id}`, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
     } catch (error) {
       return later(`Could not reach the desk (${firstLine(error)}).`, "Read the swarm again after retryAfterSeconds.", 30);
     }
@@ -1286,7 +1288,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /** The swarm as the agent reads it: each member with what its state means, the pick marked, and the accepted results as texts of their own. */
-  async function finishSwarm(id: string, view: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async function finishSwarm(id: string, view: Record<string, unknown>, signal: AbortSignal): Promise<Record<string, unknown>> {
     if (view.state === "failed") await release("swarm", id);
     const { reason, confidence, pick, ...rest } = view;
     const members = Array.isArray(view.members) ? view.members.map(fields) : [];
@@ -1294,7 +1296,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const final = pickOf(view, members, combine);
     const shown = [...(final ? [final] : []), ...[combine, ...members].filter((member): member is Record<string, unknown> => member !== undefined && member !== final)];
     const none: { resultText?: string; resultError?: string } = {};
-    const read = await Promise.all(shown.map((member) => (typeof member.result === "string" ? resultOf(member.result, member === final ? RESULT_LIMIT : MEMBER_RESULT_LIMIT) : none)));
+    const read = await Promise.all(shown.map((member) => (typeof member.result === "string" ? resultOf(member.result, member === final ? RESULT_LIMIT : MEMBER_RESULT_LIMIT, signal) : none)));
     const resultTexts: string[] = [];
     const fetched = new Set<Record<string, unknown>>();
     shown.forEach((member, i) => {
