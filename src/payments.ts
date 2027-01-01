@@ -18,8 +18,8 @@ export const RESULT_LIMIT = 20_000;
 export const MEMBER_RESULT_LIMIT = 6_000;
 /** The fewest and most agents a swarm hires for its parts or answers; a split swarm's combine is one more. */
 export const SWARM_SIZE = { min: 2, max: 5 } as const;
-/** How long brainchain_get_swarm waits for a swarm to finish before it answers: inside the minute many clients allow a call. */
-export const SWARM_WAIT_SECONDS = 40;
+/** The longest brainchain_get_swarm may be asked to wait. A swarm takes hours, so a wait is for a state about to change. */
+export const SWARM_WAIT_LIMIT = 180;
 /** The token calls this server makes, for Permit2's allowance on a payment and the registry's on a bond. */
 export const erc20 = parseAbi([
   "function balanceOf(address owner) view returns (uint256)",
@@ -92,8 +92,7 @@ export interface DeskOptions {
   askAgainMs?: number;
   /** The budget and daily limit, shared with whatever else spends from the wallet; made here when absent. */
   limits?: Limits;
-  /** How long brainchain_get_swarm waits for a swarm to finish, and how often it reads it meanwhile. */
-  swarmWaitMs?: number;
+  /** How often a swarm is read while a call waits on it. */
   swarmPollMs?: number;
 }
 
@@ -971,6 +970,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (response.status === 403) throw new Error(`This order was paid by another wallet, and only the wallet that paid can read it. This server signs with ${account().address}.`);
     if (response.status === 404) {
       if (paid.has(keyed("grade", order))) throw new Error("This id is a grade, not a task's order. Read it with brainchain_get_grade.");
+      if (paid.has(keyed("swarm", order))) throw new Error("This id is a swarm, not a task's order. Read it with brainchain_get_swarm.");
       const at = paid.get(keyed("task", order))?.at;
       // Only an order this server paid for can be said never to have been charged.
       if (at === undefined) throw new Error("The desk has no order with this id. Check the id: it must be one that brainchain_post_task returned.");
@@ -1218,7 +1218,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   async function settling(id: string, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
     const headers = await signedRead(id, SWARMS_PATH);
     let view: Record<string, unknown> | undefined;
-    while (await pause(options.swarmPollMs ?? 5_000, signal)) {
+    while (await pause(options.swarmPollMs ?? SWARM_POLL_MS, signal)) {
       const read = await fetchImpl(`${route.swarm}/${id}`, { headers, signal })
         .then((response) => (response.ok ? jsonObject(response) : undefined))
         .catch(() => undefined);
@@ -1230,19 +1230,20 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /**
-   * A swarm as the wallet that paid reads it, read again until it is done or the wait runs out. Each accepted result is
-   * fetched once, at the end: the final result first, up to RESULT_LIMIT, and the others up to MEMBER_RESULT_LIMIT.
+   * A swarm as the wallet that paid reads it, at once, or read again for up to `waitSeconds` until it is done. Each
+   * accepted result is fetched once, at the end: the final result first, up to RESULT_LIMIT, the others up to
+   * MEMBER_RESULT_LIMIT.
    */
-  async function getSwarm(id: string, signal?: AbortSignal): Promise<unknown> {
+  async function getSwarm(id: string, waitSeconds = 0, signal?: AbortSignal): Promise<unknown> {
     const headers = await signedRead(id, SWARMS_PATH);
-    const stopAt = Date.now() + (options.swarmWaitMs ?? SWARM_WAIT_SECONDS * 1000);
+    const stopAt = Date.now() + Math.min(waitSeconds, SWARM_WAIT_LIMIT) * 1000;
     const waiting = signal ?? new AbortController().signal;
     for (;;) {
       const read = await readSwarm(id, headers);
       if (!("view" in read)) return read.reply;
       const left = stopAt - Date.now();
       const finished = read.view.state === "done" || read.view.state === "failed";
-      if (finished || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? 5_000, left), waiting))) return finishSwarm(id, read.view);
+      if (finished || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) return finishSwarm(id, read.view);
     }
   }
 
@@ -1283,6 +1284,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   /** The swarm as the agent reads it: each member with what its state means, the pick marked, and the accepted results as texts of their own. */
   async function finishSwarm(id: string, view: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (view.state === "failed") await release("swarm", id);
+    const { reason, confidence, pick, ...rest } = view;
     const members = Array.isArray(view.members) ? view.members.map(fields) : [];
     const combine = view.combine === undefined ? undefined : fields(view.combine);
     const final = pickOf(view, members, combine);
@@ -1301,13 +1303,18 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const known = (member: Record<string, unknown>) => typeof member.state === "string" && ORDER_STATES.has(member.state);
     const annotated = (member: Record<string, unknown>) => ({
       ...member,
+      accepted: acceptedOf(member),
       ...(member === final ? { picked: true } : {}),
       ...(known(member) ? { next: guidance({ ...member, network: view.network, ...(fetched.has(member) ? { resultText: "" } : {}) }, config).next } : {}),
     });
+    const decided = view.decision !== undefined || confidence !== undefined;
+    const failure = view.state === "failed" && typeof reason === "string" ? { failure: reason } : {};
     return {
-      ...view,
+      ...rest,
       members: members.map(annotated),
       ...(combine ? { combine: annotated(combine) } : {}),
+      ...(decided ? { pick: { taskId: null, ...fields(pick), reason: typeof reason === "string" ? reason : "", confidence: typeof confidence === "number" ? confidence : null } } : {}),
+      ...failure,
       ...swarmGuidance(view, config, final === undefined || fetched.has(final)),
       ...(resultTexts.length > 0 ? { resultTexts } : {}),
     };
@@ -1569,6 +1576,16 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
   // The order can read posted a moment before the task's status reaches it.
   if (view.state === "posted" && task.status === undefined) return wait(20, "The task is posted; its status shows here shortly.");
   return wait(60, "The order is in progress.");
+}
+
+const SWARM_POLL_MS = 10_000;
+
+/** Whether BrainChain accepted a member's work: null until it is graded. */
+function acceptedOf(member: Record<string, unknown>): boolean | null {
+  const task = fields(member.task);
+  if (typeof member.result === "string") return true;
+  if (typeof task.accepted === "boolean") return task.accepted;
+  return member.state === "refunding" || member.state === "refunded" || member.state === "refund-failed" || task.status === "refunded" ? false : null;
 }
 
 /** What hiring a swarm tells the agent to do next. */

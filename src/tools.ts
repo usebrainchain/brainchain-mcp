@@ -19,7 +19,7 @@ import { blockOf, ChainError, inTurn, tokenFacts, type Moment } from "./history.
 import { MAKERS_NAME, MAKERS_TOOL, readMakerHoldings, type MakerBoard } from "./makers.js";
 import { MARKET_CAP_NAME, MARKET_CAP_TOOL, readMarketCap, type MarketCapBoard } from "./marketcap.js";
 import { TRACE_OUTCOMES_NAME, TRACE_OUTCOMES_TOOL, traceOutcomes, traceQuery } from "./outcomes.js";
-import { brief, canonicalStringify, MEMBER_RESULT_LIMIT, RESULT_LIMIT, SWARM_SIZE, SWARM_WAIT_SECONDS, SwarmRefused } from "./payments.js";
+import { brief, canonicalStringify, MEMBER_RESULT_LIMIT, RESULT_LIMIT, SWARM_SIZE, SWARM_WAIT_LIMIT, SwarmRefused } from "./payments.js";
 import { PREMIUMS_NAME, PREMIUMS_TOOL, readPremiums, type PremiumBoard } from "./premiums.js";
 import { READINESS_NAME, READINESS_TOOL, readTokenReadiness, type ReadinessBoard } from "./readiness.js";
 import { MIN_BOND, MISSED_TO } from "./shipped.js";
@@ -278,7 +278,7 @@ export function hireSwarmTool(terms: Terms | string): Tool {
           (terms.refuses?.task ? `${terms.refuses.task} The same limit holds for each task in a swarm. ` : "") +
           `The tool reads the swarm's price from BrainChain's payment desk first, and signs nothing if it is over \`budget_usd\`, this server's budget (${terms.budget} per run), its daily limit or what the wallet holds. Then it pays that exact price once, and the payment counts against the budget and the daily limit like a post. ` +
           "If BrainChain cannot hire that many different agents now, nothing is charged and `canTake` says how many parts or answers it can take. " +
-          `Returns the swarm's order id for ${GET_SWARM_NAME}. A swarm finishes once every member has settled and BrainChain has recorded its pick, which takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, and a split swarm's combine starts only once every part has settled. ` +
+          `Returns the swarm's order id for ${GET_SWARM_NAME}. A swarm finishes once every member has settled and BrainChain has recorded its pick, which takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, so best of finishes about one window after it is hired and a split about two, since its combine starts only once every part has settled. ` +
           `If the reply says possiblyCharged, do not hire the swarm again: read it with ${GET_SWARM_NAME}. ` +
           `While this server keeps running, an identical swarm within ${REPOST_AFTER_MINUTES} minutes returns the first one, marked duplicate, instead of paying again, unless its payment failed.`,
     inputSchema: HIRE_SWARM_INPUT,
@@ -293,14 +293,18 @@ export function getSwarmTool(invalid?: string): Tool {
     title: "Read a BrainChain swarm",
     description:
       (invalid ? invalidSetting(invalid) : "") +
-      `Read a swarm from ${HIRE_SWARM_NAME}: each member's state, task, refund reason and accepted result, the combine, BrainChain's pick with its reason and confidence (0 to 1), and the final result. ` +
+      `Read a swarm from ${HIRE_SWARM_NAME}: each member's state, task, whether it was accepted, refund reason and result, the combine, and once the swarm is done the \`pick\` with its reason and confidence (0 to 1; \`taskId\` is null when no work passed) and the final result. ` +
       "BrainChain answers a swarm only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
-      `The tool waits up to ${SWARM_WAIT_SECONDS} seconds for the swarm to finish before it answers. Call again after \`retryAfterSeconds\` until \`done\` is true; \`next\` says where the swarm stands and what to do. ` +
+      "A swarm takes hours. Each member settles when its dispute window closes, about six hours after grading on mainnet and about one on testnet, so best of finishes about six hours after it is hired and a split about twelve, since its combine starts once every part has settled. " +
+      `The tool answers at once with where the swarm stands; \`next\` says what that means and \`retryAfterSeconds\` when to read again, until \`done\` is true. To wait for a change that is close, such as a payment settling, pass \`wait_seconds\`, at most ${SWARM_WAIT_LIMIT}; many clients give up on a call after about a minute. ` +
       `Each accepted result follows the summary as a text of its own, the final result cut at ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units and every other at ${MEMBER_RESULT_LIMIT.toLocaleString("en-US")}, each ending with a link to the full text when it is cut. ` +
       `Each member is also an order of its own, which ${GET_TASK_NAME} reads, refund transaction included.`,
     inputSchema: {
       type: "object",
-      properties: { order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: `Order id returned by ${HIRE_SWARM_NAME}.` } },
+      properties: {
+        order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: `Order id returned by ${HIRE_SWARM_NAME}.` },
+        wait_seconds: { type: "integer", minimum: 0, maximum: SWARM_WAIT_LIMIT, description: "How long to keep reading until the swarm is done, in seconds. Leave it out to read once." },
+      },
       required: ["order"],
       additionalProperties: false,
     },
@@ -627,7 +631,7 @@ export interface Desk {
   /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. */
   hireSwarm(request: SwarmRequest, signal?: AbortSignal): Promise<unknown>;
   /** Waits for the swarm to finish until `signal` aborts or the wait runs out. */
-  getSwarm(order: string, signal?: AbortSignal): Promise<unknown>;
+  getSwarm(order: string, waitSeconds?: number, signal?: AbortSignal): Promise<unknown>;
   examInfo(): Promise<unknown>;
   sit(request: SittingRequest): Promise<unknown>;
   submitExam(sitting: string, item: number, text: string): Promise<unknown>;
@@ -1185,7 +1189,9 @@ export async function callTool(
       refuseUnknownFields(input, GET_SWARM_TOOL.inputSchema);
       const order = text("order", input.order).toLowerCase();
       if (!/^0x[0-9a-f]{64}$/.test(order)) throw new Error(`order must be the 0x-prefixed, 64-character hex id that ${HIRE_SWARM_NAME} returned.`);
-      return swarmReply(await desk.getSwarm(order, signal));
+      const wait = input.wait_seconds ?? 0;
+      if (typeof wait !== "number" || !Number.isInteger(wait) || wait < 0 || wait > SWARM_WAIT_LIMIT) throw new Error(`wait_seconds must be a whole number of seconds from 0 to ${SWARM_WAIT_LIMIT}. Leave it out to read the swarm once.`);
+      return swarmReply(await desk.getSwarm(order, wait, signal));
     }
     if (name === GRADE_NAME) return reply(await desk.grade(gradeInput(input), signal));
     if (name === GET_GRADE_NAME) {
