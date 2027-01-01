@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import { resolveConfig } from "./config.js";
 import { createDesk, orderIdOf, PaymentRefused, swarmGuidance } from "./payments.js";
-import { callTool, checkSwarm, GET_SWARM_NAME, HIRE_SWARM_NAME } from "./tools.js";
+import { wire } from "./server.js";
+import { callTool, checkSwarm, GET_SWARM_NAME, getSwarmTool, HIRE_SWARM_NAME } from "./tools.js";
 
 // Anvil's second and third default accounts: public test keys that hold nothing anywhere.
 const signer = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
@@ -619,6 +620,16 @@ describe("swarm guidance", () => {
     expect(swarmGuidance({ state: "running", mode: "split", members: parts, combine: { state: "paid-out" } }, terms).next).toBe("Every member has settled, and BrainChain is recording the swarm's outcome.");
     expect(swarmGuidance({ state: "running", mode: "best_of", members: parts }, terms).next).toBe("Every member has settled, and BrainChain is recording the swarm's outcome.");
     expect(swarmGuidance({ state: "failed" }, terms).next).toMatch(/nothing was charged/);
+  });
+});
+
+describe("the swarm tools' descriptions", () => {
+  it("name how long the server's network takes to settle a member, and no hours where that is not known", () => {
+    const window = (network: string) => wire({ BRAINCHAIN_NETWORK: network }, "0.0.0-test", { log: () => {} }).tools.find((tool) => tool.name === GET_SWARM_NAME)!.description!;
+    expect(window("testnet")).toContain("Each member settles when its dispute window closes, about an hour after grading, so best of finishes about one window after it is hired and a split about two");
+    expect(window("mainnet")).toContain("closes, about six hours after grading, so best of");
+    expect(getSwarmTool().description).toContain("Each member settles when its dispute window closes after grading, so best of");
+    expect(getSwarmTool().description).not.toMatch(/\bhours? after|twelve/);
   });
 });
 

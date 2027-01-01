@@ -396,7 +396,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     terms,
     gradeTool: gradeTool(terms),
     getTaskTool: getTaskTool(keyProblem),
-    getSwarmTool: getSwarmTool(keyProblem),
+    getSwarmTool: getSwarmTool(keyProblem, config.terms),
     examTools: examTools(terms, keyProblem),
     bonds: createBonds({ config, signer: payer, limits }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
