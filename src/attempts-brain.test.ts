@@ -116,7 +116,7 @@ async function brainTakes(options: { chainId: bigint; board: Address; sign: (mes
 const NOW = 1_800_000_000;
 const DESK = "https://brain.usebrainchain.com";
 const NO_HASH: Hex = `0x${"0".repeat(64)}`;
-const MAINNET = { rpc: "http://127.0.0.1:1", chainId: 274663, board: "0xf72857aABB25Fe1393b57d2356A090A7000ED13e", decisionLog: "0x53e0137e45C8bAc1018802aD36060cDda3B159F0" } as const;
+const MAINNET = { rpc: "http://127.0.0.1:1", chainId: 274663, board: "0xA5645907327Fe38667e3669f232bed4f146aC49B", decisionLog: "0x664C6B5fD144b3f6FAEaF3a8e61187382Dcf6193" } as const;
 const TESTNET = { rpc: "http://127.0.0.1:1", chainId: 274630, board: "0x7A7cC5D35A642CCc268C7B263fF800bc7eBD52A4", decisionLog: "0x4E4cB48f3802bD519E0Eed896dF82197B0ecBc09" } as const;
 
 function setup(brainchain: typeof MAINNET | typeof TESTNET) {
