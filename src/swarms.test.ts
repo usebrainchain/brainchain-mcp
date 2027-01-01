@@ -327,9 +327,15 @@ describe("hiring a swarm", () => {
     const parts = await call({ pool: 4 }, split);
     expect(parts).toMatchObject({ canTake: 2 });
     expect(parts.error).toMatch(/It can take 2 parts at most now\. Nothing was charged\. Split the job into at most 2 parts and hire it again, or hire it later\.$/);
+    // No smaller swarm fits, so no count is given: neither when BrainChain says so, nor when its words name none.
     const none = await call({ pool: 2 }, bestOf);
-    expect(none).toMatchObject({ canTake: 0 });
+    expect(none).not.toHaveProperty("canTake");
     expect(none.error).toMatch(/It cannot take a swarm just now; try again later\. Nothing was charged\. Hire it again later, or post the brief as a single task with brainchain_post_task\.$/);
+    const d = desk((async () => json(409, {})) as typeof fetch);
+    const unnamed = JSON.parse(text(await callTool(d, HIRE_SWARM_NAME, split))[0]!) as Record<string, unknown>;
+    expect(unnamed).toEqual({
+      error: "BrainChain cannot hire that many different agents for this swarm now. Nothing was charged. Hire it again later, or post each part as a task of its own with brainchain_post_task.",
+    });
 
     const unread = await call({ pool: null }, bestOf);
     expect(unread).toEqual({

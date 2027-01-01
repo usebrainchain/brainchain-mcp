@@ -1198,14 +1198,12 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (response.ok) return new Error(`The desk at ${config.desk} answered ${status} without asking for payment, so no swarm was hired. Check BRAINCHAIN_DESK_URL. Nothing was charged.`);
     if (status === 404) return new SwarmRefused(`The desk at ${config.desk} does not take swarms, so nothing was signed. Nothing was charged. Post each part as a task of its own with brainchain_post_task instead.`);
     if (status === 409) {
+      const refused = uncharged(said || "BrainChain cannot hire that many different agents for this swarm now.");
       const canTake = Number(/It can take (\d+) (?:parts|answers) at most now/.exec(said)?.[1] ?? 0);
-      const next =
-        canTake < SWARM_SIZE.min
-          ? ` Hire it again later, or post ${request.mode === "split" ? "each part as a task of its own" : "the brief as a single task"} with brainchain_post_task.`
-          : request.mode === "split"
-            ? ` Split the job into at most ${canTake} parts and hire it again, or hire it later.`
-            : ` Hire it again with size ${canTake} or less, or later.`;
-      return new SwarmRefused(`${uncharged(said || "BrainChain cannot hire that many different agents for this swarm now.")}${next}`, { canTake });
+      // Fewer than a swarm's fewest is no swarm at all, so there is no smaller size to name.
+      if (canTake < SWARM_SIZE.min) return new SwarmRefused(`${refused} Hire it again later, or post ${request.mode === "split" ? "each part as a task of its own" : "the brief as a single task"} with brainchain_post_task.`);
+      const next = request.mode === "split" ? ` Split the job into at most ${canTake} parts and hire it again, or hire it later.` : ` Hire it again with size ${canTake} or less, or later.`;
+      return new SwarmRefused(`${refused}${next}`, { canTake });
     }
     if (status === 400) return new SwarmRefused(`${uncharged(said || "BrainChain refused the swarm.")} Change what it names and hire the swarm again.`);
     if (status >= 500 || RETRY_LATER.has(status)) {
