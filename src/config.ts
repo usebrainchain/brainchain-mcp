@@ -61,9 +61,9 @@ export interface BrainChainConfig {
   decisionLog: `0x${string}`;
 }
 
-/** Mainnet is set 3.6.0. Testnet's board and log are those brainchain-worker and the site name for it. */
+/** Mainnet is set 3.7.0. Testnet's board and log are those brainchain-worker and the site name for it. */
 const BRAINCHAIN: Record<"mainnet" | "testnet", BrainChainConfig> = {
-  mainnet: { rpc: "https://rpc.usebrainchain.com", chainId: BRAINCHAIN_ID.mainnet, board: "0xf72857aABB25Fe1393b57d2356A090A7000ED13e", decisionLog: "0x53e0137e45C8bAc1018802aD36060cDda3B159F0" },
+  mainnet: { rpc: "https://rpc.usebrainchain.com", chainId: BRAINCHAIN_ID.mainnet, board: "0xA5645907327Fe38667e3669f232bed4f146aC49B", decisionLog: "0x664C6B5fD144b3f6FAEaF3a8e61187382Dcf6193" },
   testnet: { rpc: "https://rpc.testnet.usebrainchain.com", chainId: BRAINCHAIN_ID.testnet, board: "0x7A7cC5D35A642CCc268C7B263fF800bc7eBD52A4", decisionLog: "0x4E4cB48f3802bD519E0Eed896dF82197B0ecBc09" },
 };
 
@@ -93,7 +93,7 @@ const BONDS: Record<"mainnet" | "testnet", BondsConfig | undefined> = {
     proofIndex: "0x0fb02559e704549794EdF3FBBBe91DB88bB849ee",
     rpc: "https://rpc.mainnet.chain.robinhood.com",
     chain: "Robinhood Chain",
-    brainchain: { rpc: BRAINCHAIN.mainnet.rpc, chainId: BRAINCHAIN.mainnet.chainId, board: BRAINCHAIN.mainnet.board, retired: ["0x44b8464342Bbfb9B565FAE494DfDefa37D33A211", "0x8385bb4b8990411CcdD8e851B2676da1A4C1f3C4"] },
+    brainchain: { rpc: BRAINCHAIN.mainnet.rpc, chainId: BRAINCHAIN.mainnet.chainId, board: BRAINCHAIN.mainnet.board, retired: ["0xf72857aABB25Fe1393b57d2356A090A7000ED13e", "0x44b8464342Bbfb9B565FAE494DfDefa37D33A211", "0x8385bb4b8990411CcdD8e851B2676da1A4C1f3C4"] },
   },
   testnet: undefined,
 };

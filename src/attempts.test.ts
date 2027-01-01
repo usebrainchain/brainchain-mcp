@@ -111,16 +111,16 @@ const fenced = (total: number, file = MAX_PROOF_BYTES) => `\`\`\`lean${" ".repea
 
 describe("the signed messages", () => {
   it("are byte for byte what release 17's brain and brainchain-worker sign", () => {
-    expect(attemptMessage(CHAIN, BOARD, 12n, HASH)).toBe(`BrainChain lean attempt v1\nchain 274663\nboard 0xf72857aabb25fe1393b57d2356a090a7000ed13e\ntask 12\nhash ${HASH}`);
+    expect(attemptMessage(CHAIN, BOARD, 12n, HASH)).toBe(`BrainChain lean attempt v1\nchain 274663\nboard 0xa5645907327fe38667e3669f232bed4f146ac49b\ntask 12\nhash ${HASH}`);
     expect(receiptMessage(CHAIN, BOARD, { task: 12n, attempt: 3, solver: account.address, sha256: SHA, received: RECEIVED })).toBe(
-      `BrainChain lean attempt receipt v1\nchain 274663\nboard 0xf72857aabb25fe1393b57d2356a090a7000ed13e\ntask 12\nattempt 3\nsolver ${me}\nsha256 ${SHA}\nreceived ${RECEIVED}`,
+      `BrainChain lean attempt receipt v1\nchain 274663\nboard 0xa5645907327fe38667e3669f232bed4f146ac49b\ntask 12\nattempt 3\nsolver ${me}\nsha256 ${SHA}\nreceived ${RECEIVED}`,
     );
-    expect(resultMessage(CHAIN, BOARD, 12n, HASH)).toBe(`BrainChain result v2\nchain 274663\nboard 0xf72857aabb25fe1393b57d2356a090a7000ed13e\ntask 12\nhash ${HASH}`);
+    expect(resultMessage(CHAIN, BOARD, 12n, HASH)).toBe(`BrainChain result v2\nchain 274663\nboard 0xa5645907327fe38667e3669f232bed4f146ac49b\ntask 12\nhash ${HASH}`);
     expect(workerId(account.address)).toBe(`0x000000000000000000000000${me.slice(2)}`);
   });
 
   it("name BrainChain's board and DecisionLog on each network", () => {
-    expect(config.brainchain).toEqual({ rpc: "https://rpc.usebrainchain.com", chainId: 274663, board: "0xf72857aABB25Fe1393b57d2356A090A7000ED13e", decisionLog: "0x53e0137e45C8bAc1018802aD36060cDda3B159F0" });
+    expect(config.brainchain).toEqual({ rpc: "https://rpc.usebrainchain.com", chainId: 274663, board: "0xA5645907327Fe38667e3669f232bed4f146aC49B", decisionLog: "0x664C6B5fD144b3f6FAEaF3a8e61187382Dcf6193" });
     expect(config.bonds!.brainchain.board).toBe(config.brainchain.board);
     expect(resolveConfig({ BRAINCHAIN_NETWORK: "testnet" }).brainchain).toEqual({ rpc: "https://rpc.testnet.usebrainchain.com", chainId: 274630, board: "0x7A7cC5D35A642CCc268C7B263fF800bc7eBD52A4", decisionLog: "0x4E4cB48f3802bD519E0Eed896dF82197B0ecBc09" });
   });
