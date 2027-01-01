@@ -1242,19 +1242,25 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     let first: { state: unknown } | undefined;
     for (;;) {
       const read = await readSwarm(id, headers, waiting);
-      if (!("view" in read)) return read.reply;
-      const { state } = read.view;
-      first ??= { state };
+      let over: boolean;
+      if ("view" in read) {
+        const { state } = read.view;
+        first ??= { state };
+        // A wait is for a change that is close, such as a payment settling, so any new state ends it.
+        over = state !== first.state || state === "done" || state === "failed";
+      } else {
+        // A read the desk could not answer just now is tried again while the wait lasts, and returned if it runs out.
+        over = !read.again;
+      }
       const left = stopAt - Date.now();
-      // A wait is for a change that is close, such as a payment settling, so any new state ends it.
-      const changed = state !== first.state || state === "done" || state === "failed";
-      if (changed || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) return finishSwarm(id, read.view, waiting);
+      if (!over && left > 0 && (await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) continue;
+      return "view" in read ? finishSwarm(id, read.view, waiting) : read.reply;
     }
   }
 
-  /** One read of a swarm, which ends when `signal` aborts. */
-  async function readSwarm(id: string, headers: Record<string, string>, signal: AbortSignal): Promise<{ view: Record<string, unknown> } | { reply: Record<string, unknown> }> {
-    const later = (error: string, next: string, retryAfterSeconds: number) => ({ reply: { order: id, error, done: false, next, retryAfterSeconds } });
+  /** One read of a swarm, which ends when `signal` aborts. `again` marks an answer that may be different in a moment. */
+  async function readSwarm(id: string, headers: Record<string, string>, signal: AbortSignal): Promise<{ view: Record<string, unknown> } | { reply: Record<string, unknown>; again?: true }> {
+    const later = (error: string, next: string, retryAfterSeconds: number) => ({ reply: { order: id, error, done: false, next, retryAfterSeconds }, again: true as const });
     let response: Response;
     try {
       response = await fetchImpl(`${route.swarm}/${id}`, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });

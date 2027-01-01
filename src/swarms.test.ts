@@ -475,6 +475,36 @@ describe("reading a swarm", () => {
     expect(gets).toBe(2);
   });
 
+  it("keeps waiting through a busy desk or a dropped connection, and gives the last error if the wait runs out", async () => {
+    const order = `0x${"ab".repeat(32)}`;
+    const mock = swarmDesk({ view: () => ({ state: "done", members: [] }) });
+    mock.swarms.set(order, { id: order, body: {}, tasks: 3, state: "running", payer: signer.address });
+    let gets = 0;
+    const d = desk(((input: RequestInfo | URL, init?: RequestInit) => {
+      const n = gets++;
+      if (n === 0) return Promise.resolve(json(503, { error: "Busy." }));
+      if (n === 1) return Promise.reject(new TypeError("fetch failed"));
+      return mock.fetchImpl(input, init);
+    }) as typeof fetch);
+    expect(await d.getSwarm(order, 5)).toMatchObject({ order, state: "done", done: true });
+    expect(gets).toBe(3);
+
+    // Without a wait, the first error is the answer.
+    gets = 0;
+    expect(await d.getSwarm(order)).toMatchObject({ order, error: "The desk answered 503.", done: false, retryAfterSeconds: 30 });
+    expect(gets).toBe(1);
+
+    let asked = 0;
+    const busy = desk((async () => {
+      asked++;
+      return json(503, { error: "Busy." }, { "retry-after": "12" });
+    }) as typeof fetch);
+    const started = Date.now();
+    expect(await busy.getSwarm(order, 0.2)).toMatchObject({ order, error: "The desk answered 503.", done: false, retryAfterSeconds: 12 });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(190);
+    expect(asked).toBeGreaterThan(2);
+  });
+
   it("reads a split's combine as its final result", async () => {
     const parts = [0, 1, 2].map((i) => ({ ...member(i, "paid-out", { ...accepted, result: record(i) }), role: "part", title: `Part ${i + 1}` }));
     const combine = { ...member(3, "paid-out", { ...accepted, result: record(3) }), role: "combine", title: split.title };
