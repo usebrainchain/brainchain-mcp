@@ -49,6 +49,13 @@ interface Script {
   view?: (swarm: Swarm, read: number) => Record<string, unknown>;
   /** Accepted results by their record URL. */
   records?: Record<string, string>;
+  /**
+   * What a payment is answered with in place of a swarm: a status and body, with the swarm kept on record as `keep`
+   * if given, a dropped connection, or no answer until the request is aborted.
+   */
+  answer?: { status: number; body?: Record<string, unknown>; keep?: string } | "drop" | "stall";
+  /** When the desk deleted every swarm's record, which it then answers 410 for. */
+  deleted?: string;
 }
 
 const json = (status: number, body: unknown, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
@@ -95,6 +102,7 @@ function swarmDesk(script: Script = {}) {
   };
 
   async function read(request: Request, id: string): Promise<Response> {
+    if (script.deleted) return json(410, { error: "This swarm's record was deleted.", deletedAt: script.deleted });
     const swarm = swarms.get(id);
     if (!swarm) return json(404, { error: "No swarm with that id." });
     const signature = request.headers.get("x-brainchain-signature");
@@ -150,6 +158,13 @@ function swarmDesk(script: Script = {}) {
     if (late) return late;
     payments.push(payment);
     const id = orderIdOf(payment);
+    const { answer } = script;
+    if (answer === "drop") throw new TypeError("fetch failed");
+    if (answer === "stall") return new Promise<Response>((_, reject) => request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true }));
+    if (answer) {
+      if (answer.keep) swarms.set(id, { id, body, tasks, state: answer.keep, payer: signer.address });
+      return json(answer.status, answer.body ?? {});
+    }
     const swarm = { id, body, tasks, state: script.settle === "unconfirmed" ? "unconfirmed" : script.settle === "processing" ? "paying" : "paid", payer: signer.address };
     swarms.set(id, swarm);
     if (script.settle === "processing") return json(409, { error: "This payment is already being processed.", order: id, status: `/x402/swarms/${id}` });
@@ -373,6 +388,115 @@ describe("hiring a swarm", () => {
   });
 });
 
+describe("a swarm's payment once it is signed", () => {
+  const refusals: [Script["answer"], string][] = [
+    [{ status: 402, body: { error: "insufficient_funds" } }, "The paying wallet holds less than the 3 test USDG a swarm costs on Robinhood Chain testnet. Nothing was charged."],
+    [{ status: 412 }, "Permit2 is not yet approved to spend this wallet's test USDG. Ask your operator to run `npx -y brainchain-mcp approve` once"],
+    [{ status: 402, body: { error: "insufficient_funds" }, keep: "failed" }, "The paying wallet holds less than the 3 test USDG a swarm costs"],
+  ];
+
+  it("takes a 402 or a 412 the desk holds no open swarm for as refused, frees the budget and lets the swarm be hired again", async () => {
+    for (const [answer, message] of refusals) {
+      const script: Script = { answer };
+      const mock = swarmDesk(script);
+      const asked: string[] = [];
+      const d = desk(((input: RequestInfo | URL, init?: RequestInit) => {
+        if ((input instanceof Request ? input.method : (init?.method ?? "GET")) === "GET") asked.push(input instanceof Request ? input.url : String(input));
+        return mock.fetchImpl(input, init);
+      }) as typeof fetch);
+      const refusal = d.hireSwarm(checkSwarm(bestOf));
+      await expect(refusal).rejects.toBeInstanceOf(PaymentRefused);
+      await expect(refusal).rejects.toThrow(message);
+      expect(mock.payments).toHaveLength(1);
+      // The desk was asked whether it holds the swarm before the payment was taken as refused.
+      expect(asked).toEqual([`${SWARMS}/${orderIdOf(mock.payments[0]!)}`]);
+      expect(d.spent()).toBe(0n);
+      delete script.answer;
+      expect(await d.hireSwarm(checkSwarm(bestOf))).not.toHaveProperty("duplicate");
+      expect(mock.payments).toHaveLength(2);
+    }
+  });
+
+  it("takes a 402 or a 412 for a swarm the desk still holds as possibly charged, and never pays for it again", async () => {
+    for (const status of [402, 412]) {
+      const mock = swarmDesk({ answer: { status, body: { error: "The settlement could not be confirmed." }, keep: "unconfirmed" } });
+      const d = desk(mock.fetchImpl);
+      const reply = (await d.hireSwarm(checkSwarm(bestOf))) as Record<string, unknown>;
+      const order = orderIdOf(mock.payments[0]!);
+      expect(reply).toMatchObject({ order, tasks: 3, price: "3 test USDG", possiblyCharged: true });
+      expect(reply.error).toBe(
+        `The desk answered ${status} (The settlement could not be confirmed), and it holds the swarm as unconfirmed. The payment may have gone through. Read this swarm with brainchain_get_swarm; do not hire it again.`,
+      );
+      expect(d.spent()).toBe(3_000_000n);
+      expect(await d.hireSwarm(checkSwarm(bestOf))).toMatchObject({ order, possiblyCharged: true, duplicate: true });
+      expect(mock.payments).toHaveLength(1);
+    }
+  });
+
+  it("takes a dropped connection, a timeout or a server error after signing as possibly charged", async () => {
+    const cases: [Script["answer"], string][] = [
+      ["drop", "The desk did not confirm the swarm (fetch failed)."],
+      ["stall", "The desk did not confirm the swarm (The operation was aborted due to timeout)."],
+      [{ status: 500, body: { error: "Internal error." } }, "The desk answered 500 (Internal error)."],
+      [{ status: 504 }, "The desk answered 504."],
+    ];
+    for (const [answer, cause] of cases) {
+      const mock = swarmDesk({ answer });
+      const d = desk(mock.fetchImpl, {}, { postTimeoutMs: 150 });
+      const reply = (await d.hireSwarm(checkSwarm(bestOf))) as Record<string, unknown>;
+      const order = orderIdOf(mock.payments[0]!);
+      expect(reply).toMatchObject({ order, possiblyCharged: true, statusUrl: `${SWARMS}/${order}` });
+      expect(reply.error).toBe(`${cause} The payment may have gone through. Read this swarm with brainchain_get_swarm; do not hire it again.`);
+      expect(d.spent()).toBe(3_000_000n);
+      expect(await d.hireSwarm(checkSwarm(bestOf))).toMatchObject({ order, duplicate: true });
+      expect(mock.payments).toHaveLength(1);
+    }
+  });
+
+  it("takes a server error that says nothing was charged at its word", async () => {
+    const mock = swarmDesk({ answer: { status: 503, body: { error: "BrainChain has not yet read which agents it can hire. Nothing was charged; try again in a minute." } } });
+    const d = desk(mock.fetchImpl);
+    await expect(d.hireSwarm(checkSwarm(bestOf))).rejects.toThrow(/^BrainChain has not yet read which agents it can hire\. Nothing was charged; try again in a minute\. Hire the swarm again after retryAfterSeconds\.$/);
+    expect(mock.payments).toHaveLength(1);
+    expect(d.spent()).toBe(0n);
+  });
+
+  it("signs nothing for a call cancelled before the payment, whether before the quote or while it is read", async () => {
+    const withdrawn = "The call was cancelled before any payment was signed, so no swarm was hired. Nothing was charged.";
+    const mock = swarmDesk();
+    const d = desk(mock.fetchImpl);
+    await expect(d.hireSwarm(checkSwarm(bestOf), AbortSignal.abort())).rejects.toThrow(withdrawn);
+    expect(mock.posts).toHaveLength(0);
+
+    let quoting: AbortSignal | undefined;
+    const slow = desk(((input: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init!.signal!;
+      quoting = signal;
+      return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }) as typeof fetch);
+    const cancel = new AbortController();
+    const hiring = slow.hireSwarm(checkSwarm(bestOf), cancel.signal);
+    await vi.waitFor(() => expect(quoting).toBeDefined());
+    cancel.abort();
+    await expect(hiring).rejects.toThrow(withdrawn);
+    expect(quoting!.aborted).toBe(true);
+    expect(slow.spent()).toBe(0n);
+    // A cancelled hire is not kept, so the same swarm is hired anew.
+    expect(await d.hireSwarm(checkSwarm(bestOf))).not.toHaveProperty("duplicate");
+  });
+
+  it("pays once for two identical hires in flight at the same time", async () => {
+    const mock = swarmDesk();
+    const d = desk(mock.fetchImpl);
+    const [first, second] = (await Promise.all([d.hireSwarm(checkSwarm(bestOf)), d.hireSwarm(checkSwarm({ ...bestOf, budget_usd: 5 }))])) as Record<string, unknown>[];
+    expect(mock.payments).toHaveLength(1);
+    expect(mock.posts.filter((p) => p.paid)).toHaveLength(1);
+    expect(first).not.toHaveProperty("duplicate");
+    expect(second).toEqual({ ...first, duplicate: true });
+    expect(d.spent()).toBe(3_000_000n);
+  });
+});
+
 describe("reading a swarm", () => {
   const board = "0x2b4aAf3c0B0E5B5c8b6b1cBd4e7b1c5d2f4a9E10";
   const member = (i: number, state: string, extra: Record<string, unknown> = {}) => ({
@@ -551,6 +675,54 @@ describe("reading a swarm", () => {
     expect(fetched).toHaveLength(18);
     expect(new Set(fetched).size).toBe(15);
     expect(fetched.slice(15).every((address) => [0, 1, 2, 3, 4].map(url).includes(address))).toBe(true);
+  });
+
+  it("answers a deleted swarm at once as done, waiting or not", async () => {
+    const script: Script = {};
+    const { mock, d, order } = await hired(script);
+    script.deleted = "2027-03-01T00:00:00.000Z";
+    for (const wait of [0, 60]) {
+      const started = Date.now();
+      expect(await d.getSwarm(order, wait)).toEqual({
+        order,
+        state: "deleted",
+        deletedAt: "2027-03-01T00:00:00.000Z",
+        done: true,
+        next: "The desk deleted this swarm's record when its retention ran out. What is on chain stays: each member's task, grade and ruling, and the swarm's decision.",
+      });
+      expect(Date.now() - started).toBeLessThan(2_000);
+    }
+    expect(mock.posts.filter((p) => p.paid)).toHaveLength(1);
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("reads a swarm the desk has no record of as still settling for 15 minutes after hiring, then as never charged", async () => {
+    const { mock, d, order } = await hired({});
+    mock.swarms.delete(order);
+    const settling = {
+      order,
+      error: "The desk has no swarm with this id.",
+      done: false,
+      next: "If brainchain_hire_swarm said possiblyCharged, the payment either never reached the desk or is still settling. Read the swarm again in a minute. If the desk still has no record 15 minutes after you hired it, nothing was charged and you can hire it again.",
+      retryAfterSeconds: 60,
+    };
+    expect(await d.getSwarm(order)).toEqual(settling);
+    // A wait keeps reading through it, and gives it back if it runs out.
+    const started = Date.now();
+    expect(await d.getSwarm(order, 0.2)).toEqual(settling);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(190);
+    expect(d.spent()).toBe(3_000_000n);
+
+    const now = Date.now();
+    const later = vi.spyOn(Date, "now").mockImplementation(() => now + 15 * 60_000);
+    try {
+      await expect(d.getSwarm(order)).rejects.toThrow("The desk has no swarm with this id. This server hired it more than 15 minutes ago, so it was never charged, and the swarm can be hired again.");
+      expect(d.spent()).toBe(0n);
+      expect(await d.hireSwarm(checkSwarm(bestOf))).not.toHaveProperty("duplicate");
+    } finally {
+      later.mockRestore();
+    }
+    expect(mock.payments).toHaveLength(2);
   });
 
   it("reads a split's combine as its final result", async () => {
