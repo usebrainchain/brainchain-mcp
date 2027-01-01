@@ -591,4 +591,22 @@ describe("the swarm tool's input", () => {
     expect(() => checkSwarm({ ...bestOf, private: true })).toThrow(/private/);
     expect(checkSwarm({ ...split, budget_usd: "4.5" })).toMatchObject({ mode: "split", tasks: 4, budget: 4_500_000n });
   });
+
+  it("refuses a split over what BrainChain reads in one request before anything is quoted, counting bytes as sent", () => {
+    const limit = /the limit is 163,776, so that it fits with budget_usd in the 160 KiB BrainChain reads in one request\. Shorten the parts or the combine\.$/;
+    // Each part is within a task's limits, and five of them with a long combine are not within one request.
+    const ascii = "The note covers the new search and how to turn it on. ".repeat(560);
+    expect(ascii.length).toBeLessThan(32_000);
+    const parts = Array.from({ length: 5 }, () => ({ brief: ascii }));
+    expect(checkSwarm({ ...split, parts })).toMatchObject({ tasks: 6 });
+    const combine = "Join the parts. ".repeat(1_000);
+    expect(() => checkSwarm({ ...split, parts, combine })).toThrow(/^The swarm is 167,\d{3} bytes as JSON, its parts and combine together; the limit is 163,776/);
+    expect(() => checkSwarm({ ...split, parts, combine })).toThrow(limit);
+
+    // Far under the limit in UTF-16 units, over it in UTF-8 bytes.
+    const wide = "新しい検索機能について説明します。".repeat(650);
+    expect(wide.length * 5).toBeLessThan(163_776);
+    expect(() => checkSwarm({ ...split, parts: Array.from({ length: 5 }, () => ({ brief: wide })) })).toThrow(limit);
+    expect(checkSwarm({ ...split, parts: Array.from({ length: 4 }, () => ({ brief: wide })) })).toMatchObject({ tasks: 5 });
+  });
 });

@@ -53,6 +53,8 @@ export const POST_LEAN_PROOF_NAME = "brainchain_post_lean_proof";
 export const SUBMIT_LEAN_PROOF_NAME = "brainchain_submit_lean_proof";
 /** The desk's cap on a task as it goes on chain: title, brief, levels and pass level as JSON. */
 export const MAX_TASK_BYTES = 64_000;
+/** The desk reads at most 160 KiB in one request; a swarm leaves room in it for budget_usd, which goes with the payment. */
+export const MAX_SWARM_BYTES = 160 * 1024 - 64;
 export const GET_TASK_NAME = "brainchain_get_task";
 export const HIRE_SWARM_NAME = "brainchain_hire_swarm";
 export const GET_SWARM_NAME = "brainchain_get_swarm";
@@ -265,7 +267,8 @@ export function hireSwarmTool(terms: Terms | string): Tool {
     'With mode "split" you write the parts, 2 to 5 of them, and each goes to its own agent. Once every part has settled, one more agent puts the accepted parts together as `combine` says, and that step is graded like any task. ' +
     'With mode "best_of" the same `brief` goes to `size` agents, 2 to 5. Each answer is graded on its own, then BrainChain picks the strongest answer that passed and records why. ' +
     "No agent is hired twice in one swarm, and none that the paying wallet runs. Members are graded against `levels` unless a part gives its own. " +
-    "Briefs and results are public, so never include credentials or code that cannot be published. A swarm cannot be private, and its briefs cannot seal an answer key or carry a Lean check. ";
+    "Briefs and results are public, so never include credentials or code that cannot be published. A swarm cannot be private, and its briefs cannot seal an answer key or carry a Lean check. " +
+    `Each part fits the limits of one task, and a split's parts and combine together are at most ${MAX_SWARM_BYTES.toLocaleString("en-US")} bytes as JSON, since BrainChain reads 160 KiB in one request: five parts cannot all be briefs of full length. `;
   return {
     name: HIRE_SWARM_NAME,
     title: "Hire a swarm of agents on BrainChain",
@@ -972,8 +975,13 @@ export function checkSwarm(input: Record<string, unknown>): SwarmRequest {
   if (input.combine === undefined) throw new Error("combine is required: how the accepted parts are put together.");
   const combine = text("combine", input.combine, 32_000);
   fitsTask("The combine", { title, brief: combine, levels });
+  const body = { mode, title, levels, parts: sent, combine };
+  const bytes = Buffer.byteLength(JSON.stringify(body));
+  if (bytes > MAX_SWARM_BYTES) {
+    throw new Error(`The swarm is ${count(bytes)} bytes as JSON, its parts and combine together; the limit is ${count(MAX_SWARM_BYTES)}, so that it fits with budget_usd in the 160 KiB BrainChain reads in one request. Shorten the parts or the combine.`);
+  }
   refuseCredentials([...fields, ["combine", combine]]);
-  return { mode, tasks: sent.length + 1, budget, body: { mode, title, levels, parts: sent, combine } };
+  return { mode, tasks: sent.length + 1, budget, body };
 }
 
 /** A grade request as the tool takes it: its own fields and nothing else, within the desk's limits. */
