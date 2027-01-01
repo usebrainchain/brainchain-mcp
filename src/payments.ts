@@ -1200,7 +1200,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       const canTake = Number(/It can take (\d+) (?:parts|answers) at most now/.exec(said)?.[1] ?? 0);
       const next =
         canTake < SWARM_SIZE.min
-          ? " Hire it again later, or post each part as a task of its own with brainchain_post_task."
+          ? ` Hire it again later, or post ${request.mode === "split" ? "each part as a task of its own" : "the brief as a single task"} with brainchain_post_task.`
           : request.mode === "split"
             ? ` Split the job into at most ${canTake} parts and hire it again, or hire it later.`
             : ` Hire it again with size ${canTake} or less, or later.`;
@@ -1290,25 +1290,25 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const none: { resultText?: string; resultError?: string } = {};
     const read = await Promise.all(shown.map((member) => (typeof member.result === "string" ? resultOf(member.result, member === final ? RESULT_LIMIT : MEMBER_RESULT_LIMIT) : none)));
     const resultTexts: string[] = [];
-    let finalShown = final === undefined;
+    const fetched = new Set<Record<string, unknown>>();
     shown.forEach((member, i) => {
       const { resultText, resultError } = read[i]!;
       if (resultError) member.resultError = resultError;
       if (resultText === undefined) return;
-      if (member === final) finalShown = true;
+      fetched.add(member);
       resultTexts.push(`${heading(view, member, members.length, member === final)}\n\n${resultText}`);
     });
     const known = (member: Record<string, unknown>) => typeof member.state === "string" && ORDER_STATES.has(member.state);
     const annotated = (member: Record<string, unknown>) => ({
       ...member,
       ...(member === final ? { picked: true } : {}),
-      ...(known(member) ? { next: guidance({ ...member, network: view.network }, config).next } : {}),
+      ...(known(member) ? { next: guidance({ ...member, network: view.network, ...(fetched.has(member) ? { resultText: "" } : {}) }, config).next } : {}),
     });
     return {
       ...view,
       members: members.map(annotated),
       ...(combine ? { combine: annotated(combine) } : {}),
-      ...swarmGuidance(view, config, finalShown),
+      ...swarmGuidance(view, config, final === undefined || fetched.has(final)),
       ...(resultTexts.length > 0 ? { resultTexts } : {}),
     };
   }
@@ -1627,7 +1627,7 @@ export function swarmGuidance(view: Record<string, unknown>, config: Pick<Config
     const sure = typeof view.confidence === "number" ? ` with ${percent(view.confidence)} confidence` : "";
     const because = said ? `: ${said}` : "";
     const link = final?.result ?? view.result;
-    const where = shown ? "It follows this summary." : typeof link === "string" ? `It could not be fetched just now, and is at ${link}.` : "";
+    const where = shown ? "It follows this summary." : typeof link === "string" ? `It is at ${link}.` : "";
     let outcome: string;
     if (final && split) outcome = `The combined result was accepted, and BrainChain recorded it as the swarm's final result${sure}${because}. ${where}`;
     else if (final) outcome = `BrainChain picked answer ${Number(final.index) + 1} of ${count}${typeof final.taskId === "string" ? ` (task ${final.taskId})` : ""}${sure}${because}. It is the swarm's final result. ${where}`;
