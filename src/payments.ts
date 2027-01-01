@@ -6,13 +6,20 @@ import { keccak256, parseAbi, RpcRequestError, toBytes } from "viem";
 import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINUTES, type Config } from "./config.js";
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
 import { createLimits, type Hold, type Limits } from "./limits.js";
-import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, TaskRequest } from "./tools.js";
+import type { Desk, GradeRequest, LeanProofRequest, SittingRequest, SwarmRequest, TaskRequest } from "./tools.js";
 
 const BUDGET_REASON = "budget";
 const CANCELLED = "cancelled";
+const SIGNED = "already signed";
 const DAILY_REASON = "daily limit";
 /** A result longer than this is cut, with a link to the rest. */
 export const RESULT_LIMIT = 20_000;
+/** The same for a swarm member's result that is not the swarm's final one, so a swarm's read stays readable whole. */
+export const MEMBER_RESULT_LIMIT = 6_000;
+/** The fewest and most agents a swarm hires for its parts or answers; a split swarm's combine is one more. */
+export const SWARM_SIZE = { min: 2, max: 5 } as const;
+/** The longest brainchain_get_swarm may be asked to wait. A swarm takes hours, so a wait is for a state about to change. */
+export const SWARM_WAIT_LIMIT = 180;
 /** The token calls this server makes, for Permit2's allowance on a payment and the registry's on a bond. */
 export const erc20 = parseAbi([
   "function balanceOf(address owner) view returns (uint256)",
@@ -59,13 +66,16 @@ export type Signer = ClientEvmSigner & { signMessage(args: { message: string }):
 /** How long one signed read of an order lasts; the desk takes at most a day. */
 export const READ_SECONDS = 600;
 
+export const TASKS_PATH = "/x402/tasks";
+export const SWARMS_PATH = "/x402/swarms";
+
 /**
- * What the wallet that paid signs to read its order, with the Unix second the signature stops working: the desk answers
- * an order, which names the wallet and the task it paid for, to that wallet alone.
+ * What the wallet that paid signs to read its order, or its swarm at SWARMS_PATH, with the Unix second the signature
+ * stops working: the desk answers an order, which names the wallet and what it paid for, to that wallet alone.
  */
-export function readMessage(chainId: number, order: string, expires: number): string {
+export function readMessage(chainId: number, order: string, expires: number, path = TASKS_PATH): string {
   const id = order.toLowerCase();
-  return `BrainChain read v1\nchain ${chainId}\norder ${id}\nroute GET /x402/tasks/${id}\nexpires ${expires}`;
+  return `BrainChain read v1\nchain ${chainId}\norder ${id}\nroute GET ${path}/${id}\nexpires ${expires}`;
 }
 
 export interface DeskOptions {
@@ -82,6 +92,8 @@ export interface DeskOptions {
   askAgainMs?: number;
   /** The budget and daily limit, shared with whatever else spends from the wallet; made here when absent. */
   limits?: Limits;
+  /** How often a swarm is read while a call waits on it. */
+  swarmPollMs?: number;
 }
 
 const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -180,15 +192,15 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   const fetchImpl = options.fetch ?? fetch;
   const account = () => (typeof signer === "function" ? signer() : signer);
   const limits = options.limits ?? createLimits(config, account);
-  const endpoint = `${config.desk}/x402/tasks`;
+  const endpoint = `${config.desk}${TASKS_PATH}`;
   const gradesEndpoint = `${config.desk}/x402/grades`;
-  const route = { task: endpoint, grade: gradesEndpoint, exam: `${config.desk}/x402/exams` };
+  const route = { task: endpoint, grade: gradesEndpoint, exam: `${config.desk}/x402/exams`, swarm: `${config.desk}${SWARMS_PATH}` };
   const recent = new Map<string, { at: number; reply: Promise<unknown> }>();
   /** When this process paid, or may have paid, for each order, and how to forget its post; the desk can take minutes to know one. */
   const paid = new Map<string, { at: number; forget: () => void }>();
   /** What each of those orders still holds against the budget and the daily limit. */
   const held = new Map<string, Hold>();
-  // A task's order and a grade are read at different routes, so each map entry belongs to one kind.
+  // A task's order, a grade and a swarm are read at different routes, so each map entry belongs to one kind.
   const keyed = (kind: Posted, id: string) => `${kind}:${id.toLowerCase()}`;
 
   /** The offers this server may take: its own network, asset and payee. */
@@ -241,6 +253,9 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (kind === "exam" && /rejected by spendControls/.test(message)) {
       return `The desk's price for a sitting changed between reading it and paying it, so nothing was signed. Read the price again with brainchain_exam_info and sit again with it. Nothing was charged.`;
     }
+    if (kind === "swarm" && /rejected by spendControls/.test(message)) {
+      return "The desk asked for more than the swarm's quoted price when it came to pay, so nothing was signed. Hire the swarm again to read its price anew. Nothing was charged.";
+    }
     if (/rejected by spendControls/.test(message)) {
       const price = await quotedPrice(kind);
       if (price !== undefined && price > config.maxPrice) {
@@ -275,12 +290,13 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const code = typeof reason === "string" ? reason.trim() : "";
     // One deadline for both reads, so a slow chain cannot hold the reply, and either can fail without the other.
     const deadline = AbortSignal.timeout(10_000);
-    const [funds, quoted] = await Promise.all([options.funds ? until(deadline, options.funds()).catch(() => undefined) : undefined, quotedPrice(kind, deadline)]);
+    // A swarm's price depends on its request, so it is the one quoted for it, never the smallest swarm's.
+    const [funds, quoted] = await Promise.all([options.funds ? until(deadline, options.funds()).catch(() => undefined) : undefined, kind === "swarm" ? undefined : quotedPrice(kind, deadline)]);
     const needed = quoted ?? price;
     const what = kind === "exam" ? "sitting" : kind;
     // A sitting's amounts are shown as prices are, with two decimals; a task's and a grade's as they always were.
     const shown = kind === "exam" ? formatMoney : formatUnits;
-    const again = kind === "task" ? "post again" : kind === "grade" ? "send it again" : "sit again";
+    const again = { task: "post again", grade: "send it again", exam: "sit again", swarm: "hire it again" }[kind];
     // `approve` with no amount lets Permit2 spend 100 USDG, more than a task or a grade costs. A sitting's approval is
     // its exact price, the smallest that works, so it is used up by that sitting and asked for again before the next.
     const unapproved =
@@ -301,7 +317,11 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   function possiblyCharged(kind: Posted, receipt: Record<string, unknown>, cause: string): Record<string, unknown> {
-    const follow = kind === "task" ? "Read this order with brainchain_get_task; do not post the task again." : "Read the grade with brainchain_get_grade; do not send it again.";
+    const follow = {
+      task: "Read this order with brainchain_get_task; do not post the task again.",
+      grade: "Read the grade with brainchain_get_grade; do not send it again.",
+      swarm: "Read this swarm with brainchain_get_swarm; do not hire it again.",
+    }[kind];
     return { ...receipt, possiblyCharged: true, error: `${cause} The payment may have gone through. ${follow}` };
   }
 
@@ -311,10 +331,11 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * payment may still be charged, or undefined when the desk has no order or gave it up.
    */
   async function stillOpen(kind: Posted, id: string): Promise<string | undefined> {
-    const what = kind === "task" ? "order" : "grade";
+    const what = kind === "task" ? "order" : kind;
     let response: Response;
     try {
-      response = await fetchImpl(`${route[kind]}/${id}`, { ...(kind === "task" ? { headers: await signedRead(id) } : {}), signal: AbortSignal.timeout(10_000) });
+      const signed = kind === "grade" ? {} : { headers: await signedRead(id, kind === "swarm" ? SWARMS_PATH : TASKS_PATH) };
+      response = await fetchImpl(`${route[kind]}/${id}`, { ...signed, signal: AbortSignal.timeout(10_000) });
     } catch {
       return `the ${what} could not be read`;
     }
@@ -359,12 +380,12 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       if (recent.get(key) === entry) recent.delete(key);
     };
     entry.reply.then((reply) => {
-      const { [kind === "task" ? "order" : kind === "grade" ? "grade" : "sitting"]: id, state, briefs } = reply as Record<string, unknown>;
+      const { [kind === "grade" ? "grade" : kind === "exam" ? "sitting" : "order"]: id, state, briefs } = reply as Record<string, unknown>;
       if (typeof id === "string" && kind !== "exam") paid.set(keyed(kind, id), { at: now, forget });
-      // A failed grade's reply says to send it again, and sending it again must not return this reply. Nor must a
-      // sitting that came back without its briefs, which is read from the desk when asked for again, or a void one,
-      // which the agent may sit again at once.
-      if (typeof id !== "string" || (kind === "grade" && state === "failed") || (kind === "exam" && (!Array.isArray(briefs) || state === "void"))) forget();
+      // A failed grade's or swarm's reply says to send it again, and sending it again must not return this reply. Nor
+      // must a sitting that came back without its briefs, which is read from the desk when asked for again, or a void
+      // one, which the agent may sit again at once.
+      if (typeof id !== "string" || ((kind === "grade" || kind === "swarm") && state === "failed") || (kind === "exam" && (!Array.isArray(briefs) || state === "void"))) forget();
     }, forget);
     return entry.reply;
   }
@@ -382,7 +403,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * authorization is taken over one through Permit2, which needs an approval first. Once `cancel` aborts, nothing
    * more is signed.
    */
-  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false, cancel?: AbortSignal): typeof fetch {
+  function payingFetch(payment: Payment, cap: bigint, signal: AbortSignal, authorize = false, cancel?: AbortSignal, pin?: Pin): typeof fetch {
     const client = x402Client.fromConfig({
       schemes: [{ network: config.network, client: new ExactEvmScheme(account()) }],
       ...(authorize ? { paymentRequirementsSelector: (_version: number, offers: PaymentRequirements[]) => byAuthorization(offers)! } : {}),
@@ -393,7 +414,12 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
             (r) => r.network === config.network && sameAddress(r.asset, config.asset) && sameAddress(r.payTo, config.payTo) && lapsesInTime(r),
           );
           if (kept.length === 0) payment.refused = refusedTerms(requirements);
-          return kept;
+          if (!pin || kept.length === 0) return kept;
+          const quoted = kept.filter((r) => sameAddress(r.payTo, pin.payTo) && r.amount === pin.amount);
+          if (quoted.length === 0) {
+            payment.refused = `it asked for ${[...new Set(kept.map((r) => formatUnits(BigInt(r.amount))))].join(" or ")} ${config.token} when it came to pay, not the ${formatUnits(BigInt(pin.amount))} it quoted a moment before. Hire the swarm again to read its price anew.`;
+          }
+          return quoted;
         },
       ],
     });
@@ -401,6 +427,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // signed, so parallel calls cannot overshoot either. The budget is counted before
     // the first await, so no other call can pass the check in between.
     client.onBeforePaymentCreation(async ({ selectedRequirements }) => {
+      // One payment signs once: a second signature would be a second charge.
+      if (payment.signed) return { abort: true, reason: SIGNED };
       if (cancel?.aborted) return { abort: true, reason: CANCELLED };
       const taken = await limits.take(BigInt(selectedRequirements.amount));
       if (typeof taken === "string") return { abort: true, reason: taken };
@@ -440,7 +468,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * `cancel` is the caller's: once it aborts, nothing more is signed. A payment already signed is followed to its
    * end, since stopping it then could leave it charged with no order to show for it.
    */
-  async function pay(kind: Posted, body: TaskRequest | LeanProofRequest | GradeRequest, cancel?: AbortSignal): Promise<unknown> {
+  async function pay(kind: "task" | "grade", body: TaskRequest | LeanProofRequest | GradeRequest, cancel?: AbortSignal): Promise<unknown> {
     const url = route[kind];
     const withdrawn = `The call was cancelled before any payment was signed, so nothing was ${kind === "task" ? "posted" : "graded"}. Nothing was charged.`;
     if (cancel?.aborted) throw new Error(withdrawn);
@@ -912,10 +940,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     };
   }
 
-  /** The headers that sign a read of an order as the paying wallet, for READ_SECONDS. */
-  async function signedRead(order: string): Promise<Record<string, string>> {
+  /** The headers that sign a read of an order, or of a swarm at SWARMS_PATH, as the paying wallet, for READ_SECONDS. */
+  async function signedRead(order: string, path = TASKS_PATH): Promise<Record<string, string>> {
     const expires = Math.floor(Date.now() / 1000) + READ_SECONDS;
-    const signature = await account().signMessage({ message: readMessage(config.brainchainId, order, expires) });
+    const signature = await account().signMessage({ message: readMessage(config.brainchainId, order, expires, path) });
     return { "x-brainchain-signature": signature, "x-brainchain-expires": String(expires) };
   }
 
@@ -942,6 +970,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (response.status === 403) throw new Error(`This order was paid by another wallet, and only the wallet that paid can read it. This server signs with ${account().address}.`);
     if (response.status === 404) {
       if (paid.has(keyed("grade", order))) throw new Error("This id is a grade, not a task's order. Read it with brainchain_get_grade.");
+      if (paid.has(keyed("swarm", order))) throw new Error("This id is a swarm, not a task's order. Read it with brainchain_get_swarm.");
       const at = paid.get(keyed("task", order))?.at;
       // Only an order this server paid for can be said never to have been charged.
       if (at === undefined) throw new Error("The desk has no order with this id. Check the id: it must be one that brainchain_post_task returned.");
@@ -964,22 +993,25 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // An unreadable 2xx comes from a proxy or a dropped connection; ask again.
     if (!view) return { order, error: "The desk's reply could not be read.", done: false, next: "Read the order again shortly.", retryAfterSeconds: 30 };
     if (view.state === "failed") await release("task", order);
-    // Results are served by the desk itself; anything else is left as a link.
-    if (typeof view.result === "string" && view.result.startsWith(`${config.desk}/records/`)) {
-      try {
-        const text = await fetchImpl(view.result, { signal: AbortSignal.timeout(20_000) });
-        if (text.ok) {
-          const { text: full, cut } = await capped(text);
-          view.resultText =
-            full.length <= RESULT_LIMIT && !cut
-              ? full
-              : `${full.slice(0, RESULT_LIMIT)}\n\n[Cut at ${RESULT_LIMIT.toLocaleString("en-US")} of ${cut ? "more than " : ""}${full.length.toLocaleString("en-US")} UTF-16 units. The full result is at ${view.result}.]`;
-        } else view.resultError = `The result could not be fetched (HTTP ${text.status}); it is at ${view.result}.`;
-      } catch (error) {
-        view.resultError = `The result could not be fetched (${firstLine(error)}); it is at ${view.result}.`;
-      }
-    }
+    if (typeof view.result === "string") Object.assign(view, await resultOf(view.result, RESULT_LIMIT));
     return { ...view, ...guidance(view, config) };
+  }
+
+  /**
+   * An accepted result's text, cut at `limit` UTF-16 units with a link to the rest. Results are served by the desk
+   * itself; anything else is left as a link.
+   */
+  async function resultOf(url: string, limit: number): Promise<{ resultText?: string; resultError?: string }> {
+    if (!url.startsWith(`${config.desk}/records/`)) return {};
+    try {
+      const response = await fetchImpl(url, { signal: AbortSignal.timeout(20_000) });
+      if (!response.ok) return { resultError: `The result could not be fetched (HTTP ${response.status}); it is at ${url}.` };
+      const { text, cut } = await capped(response);
+      if (text.length <= limit && !cut) return { resultText: text };
+      return { resultText: `${text.slice(0, limit)}\n\n[Cut at ${limit.toLocaleString("en-US")} of ${cut ? "more than " : ""}${text.length.toLocaleString("en-US")} UTF-16 units. The full result is at ${url}.]` };
+    } catch (error) {
+      return { resultError: `The result could not be fetched (${firstLine(error)}); it is at ${url}.` };
+    }
   }
 
   /** A grade's verdict as the desk keeps it; reading it is free and needs no key. */
@@ -1016,21 +1048,303 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     return { ...view, ...gradeGuidance(view) };
   }
 
+  /**
+   * Hires a swarm: its price is quoted for this request first, and nothing is signed when the quote is over budget_usd,
+   * the budget, the daily limit or what the wallet holds. Then it pays that exact amount, to the payee the quote named,
+   * once. An identical swarm within the window returns the first instead of paying again, under a key no task shares.
+   */
+  function hireSwarm(request: SwarmRequest, signal?: AbortSignal): Promise<unknown> {
+    const now = Date.now();
+    for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
+    const key = canonicalStringify({ kind: "swarm", network: config.network, ...request.body });
+    return once(key, now, () => paySwarm(request, signal), "swarm");
+  }
+
+  async function paySwarm(request: SwarmRequest, cancel?: AbortSignal): Promise<unknown> {
+    const withdrawn = "The call was cancelled before any payment was signed, so no swarm was hired. Nothing was charged.";
+    if (cancel?.aborted) throw new Error(withdrawn);
+    // The wallet pays, so a key it cannot use is said before the desk is asked anything.
+    account();
+    const payment: Payment = {};
+    const limit = timeLimit();
+    const stop = () => {
+      if (!payment.signed && !payment.hold) limit.abort(cancel?.reason);
+    };
+    cancel?.addEventListener("abort", stop, { once: true });
+    try {
+      let offer: Pin & Offer;
+      try {
+        offer = await quoteSwarm(request, limit.signal);
+        await affordsSwarm(request, offer, limit.signal);
+      } catch (error) {
+        if (cancel?.aborted) throw new Error(withdrawn);
+        throw error;
+      }
+      const price = BigInt(offer.amount);
+      const receipt = (id: string) => {
+        if (payment.hold) held.set(keyed("swarm", id), payment.hold);
+        return { order: id, tasks: request.tasks, price: `${formatUnits(payment.hold?.amount ?? price)} ${config.token}`, statusUrl: `${route.swarm}/${id}` };
+      };
+      let response: Response;
+      try {
+        // budget_usd goes with the payment too, so the desk refuses it as well should its price have moved.
+        const body = JSON.stringify({ ...request.body, budget_usd: formatUnits(request.budget) });
+        response = await payingFetch(payment, price, limit.signal, false, cancel, offer)(route.swarm, { method: "POST", headers: { "content-type": "application/json" }, body });
+      } catch (error) {
+        if (payment.signed) return possiblyCharged("swarm", receipt(orderIdOf(payment.signed)), `The desk did not confirm the swarm (${firstLine(error)}).`);
+        if (cancel?.aborted) {
+          await unreserve(payment);
+          throw new Error(withdrawn);
+        }
+        const why = await explainUnsigned("swarm", error, payment.refused);
+        throw /Payment creation aborted: |rejected by spendControls/.test(firstLine(error)) ? new PaymentRefused(why) : new Error(why);
+      }
+      const reply = (await until(limit.signal, jsonObject(response)).catch(() => undefined)) ?? {};
+      const { signed } = payment;
+      // Turned away before the desk asked for payment: its agents or its terms changed since the quote.
+      if (!signed) throw swarmRefused(request, response, reply);
+      const id = typeof reply.order === "string" && /^0x[0-9a-fA-F]{64}$/.test(reply.order) ? reply.order.toLowerCase() : orderIdOf(signed);
+      if (response.ok) return { ...reply, ...receipt(id), next: HIRED };
+      // The payment may have gone through and is being checked, or is still being taken: it is read, never paid again.
+      if (response.status === 502 || (response.status === 409 && typeof reply.order === "string")) {
+        const view = await settling(id, limit.signal);
+        if (view?.state === "failed") {
+          await unreserve(payment);
+          const why = typeof view.reason === "string" && view.reason.trim() ? ` ${sentence(view.reason)}` : "";
+          throw new PaymentRefused(`The payment did not settle, so nothing was charged and no swarm was hired.${why} Hire the swarm again.`);
+        }
+        if (typeof view?.state !== "string" || view.state === "paying" || view.state === "unconfirmed") {
+          return { ...possiblyCharged("swarm", { ...receipt(id), state: "unconfirmed" }, "BrainChain is still checking the payment against the chain."), retryAfterSeconds: 30 };
+        }
+        return { status: `${SWARMS_PATH}/${id}`, state: view.state, ...receipt(id), next: HIRED };
+      }
+      const said = typeof reply.error === "string" ? reply.error.trim() : "";
+      const reason = said ? ` (${said.replace(/[.!?]+$/, "")})` : "";
+      if (response.status === 402 || response.status === 412) {
+        const open = await stillOpen("swarm", id);
+        if (open) return possiblyCharged("swarm", receipt(id), `The desk answered ${response.status}${reason}, and ${open}.`);
+        await unreserve(payment);
+        throw new PaymentRefused(await explainRefusal("swarm", refusalCode(response.status, reply), price, payment.permit2));
+      }
+      if (refusedBeforeSettling(response.status) || /Nothing was charged/.test(said)) {
+        await unreserve(payment);
+        throw swarmRefused(request, response, reply);
+      }
+      return possiblyCharged("swarm", receipt(id), `The desk answered ${response.status}${reason}.`);
+    } finally {
+      cancel?.removeEventListener("abort", stop);
+      limit.clear();
+    }
+  }
+
+  /** The offer the desk quotes for this swarm, from its unpaid 402; any other answer is why it turned the swarm away. */
+  async function quoteSwarm(request: SwarmRequest, signal: AbortSignal): Promise<Pin & Offer> {
+    let response: Response;
+    try {
+      response = await fetchImpl(route.swarm, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(request.body), redirect: "error", signal });
+    } catch (error) {
+      throw new Error(await explainUnsigned("swarm", error));
+    }
+    const header = response.headers.get("payment-required");
+    if (response.status !== 402 || !header) throw swarmRefused(request, response, (await until(signal, jsonObject(response)).catch(() => undefined)) ?? {});
+    let offers: Offer[];
+    try {
+      offers = (JSON.parse(Buffer.from(header, "base64").toString("utf8")) as { accepts?: Offer[] }).accepts ?? [];
+    } catch {
+      throw new Error("The desk's payment request could not be read. Try again in a minute. Nothing was charged.");
+    }
+    const offer = ours(offers).find((o) => typeof o.amount === "string" && /^[1-9]\d{0,29}$/.test(o.amount));
+    if (offer) return offer as Pin & Offer;
+    const elsewhere = offers.filter((o) => o.network === config.network && typeof o.payTo === "string");
+    if (elsewhere.length === 0) throw new Error(`The desk does not take payment for a swarm on ${config.chain} (${config.network}). Check BRAINCHAIN_NETWORK and BRAINCHAIN_PAY_ON. Nothing was charged.`);
+    throw new Error(`The desk asked to be paid on terms this server does not accept: ${refusedTerms(elsewhere as { payTo: string; maxTimeoutSeconds: unknown }[])} Nothing was charged.`);
+  }
+
+  /** Refuses a quoted swarm before anything is signed when its price is over what the agent, the operator or the wallet allows. */
+  async function affordsSwarm(request: SwarmRequest, offer: Pin & Offer, signal: AbortSignal): Promise<void> {
+    const price = BigInt(offer.amount);
+    const tasks = BigInt(request.tasks);
+    const unit = request.mode === "split" ? "parts" : "answers";
+    const cost = `This swarm costs ${formatUnits(price)} ${config.token} for ${request.tasks} tasks`;
+    if (price > request.budget) {
+      throw new PaymentRefused(`${cost}, over the budget_usd of ${formatUnits(request.budget)}, so nothing was signed. Nothing was charged. Hire it again with budget_usd of at least ${formatUnits(price)}, or with fewer ${unit}.`);
+    }
+    const each = (price + tasks - 1n) / tasks;
+    if (each > config.maxPrice) {
+      throw new PaymentRefused(
+        `${cost}, ${formatUnits(each)} ${config.token} a task, above the ${formatUnits(config.maxPrice)} ${config.token} this server pays for one task (BRAINCHAIN_MAX_PRICE_UNITS), so nothing was signed. Ask your operator to raise BRAINCHAIN_MAX_PRICE_UNITS and restart the server. Nothing was charged.`,
+      );
+    }
+    const over = await limits.refuses(price);
+    if (over) throw new PaymentRefused(`${cost}, more than this server may still spend, so nothing was signed. ${await limitReached(config, limits, over)}`);
+    // Funds that cannot be read are left for the payment itself to explain, if it is refused.
+    const funds = options.funds ? await until(AbortSignal.any([signal, AbortSignal.timeout(10_000)]), options.funds()).catch(() => undefined) : undefined;
+    if (funds && funds.balance < price) {
+      throw new PaymentRefused(`${cost}, and the paying wallet holds ${formatUnits(funds.balance)} on ${config.chain}, so nothing was signed. Nothing was charged. Send at least ${formatUnits(price - funds.balance)} ${config.token} to ${account().address} on ${config.chain}, or hire fewer ${unit}.`);
+    }
+    if (offer.extra?.assetTransferMethod === "permit2" && funds?.allowance !== undefined && funds.allowance < price) {
+      throw new PaymentRefused(
+        `${cost}, and Permit2 may spend only ${formatUnits(funds.allowance)} of this wallet's ${config.token}, so nothing was signed. Nothing was charged. Ask your operator to run \`${approveCommand}\` with the key this server uses; it needs a little ETH on ${config.chain}.`,
+      );
+    }
+  }
+
+  /** Why the desk turned a swarm away before taking payment, with what to do next. */
+  function swarmRefused(request: SwarmRequest, response: Response, reply: Record<string, unknown>): Error {
+    const { status } = response;
+    const said = typeof reply.error === "string" && reply.error.trim() ? sentence(reply.error) : "";
+    const uncharged = (text: string) => (/Nothing was charged/.test(text) ? text : `${text} Nothing was charged.`);
+    if (response.ok) return new Error(`The desk at ${config.desk} answered ${status} without asking for payment, so no swarm was hired. Check BRAINCHAIN_DESK_URL. Nothing was charged.`);
+    if (status === 404) return new SwarmRefused(`The desk at ${config.desk} does not take swarms, so nothing was signed. Nothing was charged. Post each part as a task of its own with brainchain_post_task instead.`);
+    if (status === 409) {
+      const canTake = Number(/It can take (\d+) (?:parts|answers) at most now/.exec(said)?.[1] ?? 0);
+      const next =
+        canTake < SWARM_SIZE.min
+          ? ` Hire it again later, or post ${request.mode === "split" ? "each part as a task of its own" : "the brief as a single task"} with brainchain_post_task.`
+          : request.mode === "split"
+            ? ` Split the job into at most ${canTake} parts and hire it again, or hire it later.`
+            : ` Hire it again with size ${canTake} or less, or later.`;
+      return new SwarmRefused(`${uncharged(said || "BrainChain cannot hire that many different agents for this swarm now.")}${next}`, { canTake });
+    }
+    if (status === 400) return new SwarmRefused(`${uncharged(said || "BrainChain refused the swarm.")} Change what it names and hire the swarm again.`);
+    if (status >= 500 || RETRY_LATER.has(status)) {
+      const retryAfterSeconds = retryAfter(response) ?? 60;
+      return new SwarmRefused(`${uncharged(said || `BrainChain answered ${status}: it is busy or briefly unavailable.`)} Hire the swarm again after retryAfterSeconds.`, { retryAfterSeconds });
+    }
+    return new SwarmRefused(uncharged(said || `The desk answered ${status}.`));
+  }
+
+  /** A swarm whose payment the desk is still checking, read until it settles or `signal` aborts; undefined if never read. */
+  async function settling(id: string, signal: AbortSignal): Promise<Record<string, unknown> | undefined> {
+    const headers = await signedRead(id, SWARMS_PATH);
+    let view: Record<string, unknown> | undefined;
+    while (await pause(options.swarmPollMs ?? SWARM_POLL_MS, signal)) {
+      const read = await fetchImpl(`${route.swarm}/${id}`, { headers, signal })
+        .then((response) => (response.ok ? jsonObject(response) : undefined))
+        .catch(() => undefined);
+      if (typeof read?.state !== "string") continue;
+      view = read;
+      if (read.state !== "paying" && read.state !== "unconfirmed") break;
+    }
+    return view;
+  }
+
+  /**
+   * A swarm as the wallet that paid reads it, at once, or read again for up to `waitSeconds` until it is done. Each
+   * accepted result is fetched once, at the end: the final result first, up to RESULT_LIMIT, the others up to
+   * MEMBER_RESULT_LIMIT.
+   */
+  async function getSwarm(id: string, waitSeconds = 0, signal?: AbortSignal): Promise<unknown> {
+    const headers = await signedRead(id, SWARMS_PATH);
+    const stopAt = Date.now() + Math.min(waitSeconds, SWARM_WAIT_LIMIT) * 1000;
+    const waiting = signal ?? new AbortController().signal;
+    for (;;) {
+      const read = await readSwarm(id, headers);
+      if (!("view" in read)) return read.reply;
+      const left = stopAt - Date.now();
+      const finished = read.view.state === "done" || read.view.state === "failed";
+      if (finished || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) return finishSwarm(id, read.view);
+    }
+  }
+
+  async function readSwarm(id: string, headers: Record<string, string>): Promise<{ view: Record<string, unknown> } | { reply: Record<string, unknown> }> {
+    const later = (error: string, next: string, retryAfterSeconds: number) => ({ reply: { order: id, error, done: false, next, retryAfterSeconds } });
+    let response: Response;
+    try {
+      response = await fetchImpl(`${route.swarm}/${id}`, { headers, signal: AbortSignal.timeout(20_000) });
+    } catch (error) {
+      return later(`Could not reach the desk (${firstLine(error)}).`, "Read the swarm again after retryAfterSeconds.", 30);
+    }
+    const view = await jsonObject(response);
+    if (response.status === 410) {
+      const at = typeof view?.deletedAt === "string" ? { deletedAt: view.deletedAt } : {};
+      return { reply: { order: id, state: "deleted", ...at, done: true, next: "The desk deleted this swarm's record when its retention ran out. What is on chain stays: each member's task, grade and ruling, and the swarm's decision." } };
+    }
+    if (response.status === 403) throw new Error(`This swarm was paid by another wallet, and only the wallet that paid can read it. This server signs with ${account().address}.`);
+    if (response.status === 404) {
+      if (paid.has(keyed("task", id))) throw new Error("This id is a task's order, not a swarm. Read it with brainchain_get_task.");
+      const at = paid.get(keyed("swarm", id))?.at;
+      if (at === undefined) throw new Error("The desk has no swarm with this id. Check the id: it must be one that brainchain_hire_swarm returned.");
+      if (Date.now() - at >= REPOST_AFTER_MINUTES * 60_000) {
+        await release("swarm", id);
+        throw new Error(`The desk has no swarm with this id. This server hired it more than ${REPOST_AFTER_MINUTES} minutes ago, so it was never charged, and the swarm can be hired again.`);
+      }
+      return later(
+        "The desk has no swarm with this id.",
+        `If brainchain_hire_swarm said possiblyCharged, the payment either never reached the desk or is still settling. Read the swarm again in a minute. If the desk still has no record ${REPOST_AFTER_MINUTES} minutes after you hired it, nothing was charged and you can hire it again.`,
+        60,
+      );
+    }
+    if (response.status >= 500 || RETRY_LATER.has(response.status)) return later(`The desk answered ${response.status}.`, "The desk is busy or briefly unavailable. Read the swarm again after retryAfterSeconds.", retryAfter(response) ?? 30);
+    if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`);
+    if (!view) return later("The desk's reply could not be read.", "Read the swarm again shortly.", 30);
+    return { view };
+  }
+
+  /** The swarm as the agent reads it: each member with what its state means, the pick marked, and the accepted results as texts of their own. */
+  async function finishSwarm(id: string, view: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (view.state === "failed") await release("swarm", id);
+    const { reason, confidence, pick, ...rest } = view;
+    const members = Array.isArray(view.members) ? view.members.map(fields) : [];
+    const combine = view.combine === undefined ? undefined : fields(view.combine);
+    const final = pickOf(view, members, combine);
+    const shown = [...(final ? [final] : []), ...[combine, ...members].filter((member): member is Record<string, unknown> => member !== undefined && member !== final)];
+    const none: { resultText?: string; resultError?: string } = {};
+    const read = await Promise.all(shown.map((member) => (typeof member.result === "string" ? resultOf(member.result, member === final ? RESULT_LIMIT : MEMBER_RESULT_LIMIT) : none)));
+    const resultTexts: string[] = [];
+    const fetched = new Set<Record<string, unknown>>();
+    shown.forEach((member, i) => {
+      const { resultText, resultError } = read[i]!;
+      if (resultError) member.resultError = resultError;
+      if (resultText === undefined) return;
+      fetched.add(member);
+      resultTexts.push(`${heading(view, member, members.length, member === final)}\n\n${resultText}`);
+    });
+    const known = (member: Record<string, unknown>) => typeof member.state === "string" && ORDER_STATES.has(member.state);
+    const annotated = (member: Record<string, unknown>) => ({
+      ...member,
+      accepted: acceptedOf(member),
+      ...(member === final ? { picked: true } : {}),
+      ...(known(member) ? { next: guidance({ ...member, network: view.network, ...(fetched.has(member) ? { resultText: "" } : {}) }, config).next } : {}),
+    });
+    const decided = view.decision !== undefined || confidence !== undefined;
+    const failure = view.state === "failed" && typeof reason === "string" ? { failure: reason } : {};
+    return {
+      ...rest,
+      members: members.map(annotated),
+      ...(combine ? { combine: annotated(combine) } : {}),
+      ...(decided ? { pick: { taskId: null, ...fields(pick), reason: typeof reason === "string" ? reason : "", confidence: typeof confidence === "number" ? confidence : null } } : {}),
+      ...failure,
+      ...swarmGuidance(view, config, final === undefined || fetched.has(final)),
+      ...(resultTexts.length > 0 ? { resultTexts } : {}),
+    };
+  }
+
   /** A grade paid for this server from elsewhere, such as BrainChain's free checks, read back like one it paid itself. */
   function track(id: string): void {
     paid.set(keyed("grade", id), { at: Date.now(), forget: () => {} });
   }
 
-  return { post, get, grade, getGrade, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
+  return { post, get, grade, getGrade, hireSwarm, getSwarm, track, examInfo, sit, submitExam, examStatus, licences, agentRecord, spent: () => limits.spent() };
 }
 
 /** A payment the wallet's own limits or the desk turned down, so nothing was charged and sending it again changes nothing yet. */
 export class PaymentRefused extends Error {}
 
+/** A swarm BrainChain turned away before payment, with what the agent can act on: how many it can take now, or when to try again. */
+export class SwarmRefused extends Error {
+  constructor(
+    message: string,
+    readonly details: { canTake?: number; retryAfterSeconds?: number } = {},
+  ) {
+    super(message);
+  }
+}
+
 export class NoGrade extends Error {}
 
-/** What this server pays the desk for. A task and a grade are read back at a route of their own; a sitting is asked for again with its payment. */
-type Kind = "task" | "grade" | "exam";
+/** What this server pays the desk for. A task, a grade and a swarm are read back at a route of their own; a sitting is asked for again with its payment. */
+type Kind = "task" | "grade" | "exam" | "swarm";
 type Posted = Exclude<Kind, "exam">;
 
 /**
@@ -1095,6 +1409,12 @@ interface Offer {
 /** An offer paid by transfer authorization, which needs no approval, before one through Permit2. */
 function byAuthorization<T extends { extra?: Record<string, unknown> }>(offers: readonly T[]): T | undefined {
   return offers.find((offer) => offer.extra?.assetTransferMethod !== "permit2") ?? offers[0];
+}
+
+/** The payee and exact amount a quote named, which the payment that follows it must match. */
+interface Pin {
+  payTo: string;
+  amount: string;
 }
 
 /** The headers an x402 payment travels in: version 2's, and version 1's. */
@@ -1256,4 +1576,101 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
   // The order can read posted a moment before the task's status reaches it.
   if (view.state === "posted" && task.status === undefined) return wait(20, "The task is posted; its status shows here shortly.");
   return wait(60, "The order is in progress.");
+}
+
+const SWARM_POLL_MS = 10_000;
+
+/** Whether BrainChain accepted a member's work: null until it is graded. */
+function acceptedOf(member: Record<string, unknown>): boolean | null {
+  const task = fields(member.task);
+  if (typeof member.result === "string") return true;
+  if (typeof task.accepted === "boolean") return task.accepted;
+  return member.state === "refunding" || member.state === "refunded" || member.state === "refund-failed" || task.status === "refunded" ? false : null;
+}
+
+/** What hiring a swarm tells the agent to do next. */
+const HIRED = "BrainChain is posting the swarm's members as tasks. Read it with brainchain_get_swarm: it finishes once every member has settled, which takes hours.";
+
+/** An order's states as the desk names them, which guidance() reads. */
+const ORDER_STATES = new Set(["paying", "unconfirmed", "failed", "paid", "posted", "paid-out", "refunding", "refunded", "refund-failed"]);
+
+/** A member whose task has been paid or refunded, or was refunded without one, as the desk counts it settled. */
+const memberSettled = (member: Record<string, unknown>) => typeof member.state === "string" && !["paying", "unconfirmed", "paid", "posted", "unknown"].includes(member.state);
+
+/** The member a swarm's decision picked: the accepted combine, or the strongest accepted answer. */
+function pickOf(view: Record<string, unknown>, members: Record<string, unknown>[], combine?: Record<string, unknown>): Record<string, unknown> | undefined {
+  const pick = view.pick === undefined ? undefined : fields(view.pick);
+  if (!pick) return undefined;
+  const board = typeof pick.board === "string" ? pick.board.toLowerCase() : undefined;
+  const same = (member: Record<string, unknown>) =>
+    typeof pick.order === "string" ? member.order === pick.order : member.taskId === pick.taskId && typeof member.board === "string" && member.board.toLowerCase() === board;
+  return [...members, ...(combine ? [combine] : [])].find(same);
+}
+
+/** The line an accepted result is shown under. */
+function heading(view: Record<string, unknown>, member: Record<string, unknown>, count: number, final: boolean): string {
+  const place = typeof member.index === "number" ? member.index + 1 : undefined;
+  const title = typeof member.title === "string" ? member.title : typeof view.title === "string" ? view.title : "";
+  const name = member.role === "combine" ? `Combined result: ${title}` : member.role === "part" ? `Part ${place} of ${count}: ${title}` : `Answer ${place} of ${count}`;
+  const task = typeof member.taskId === "string" ? `task ${member.taskId}, ` : "";
+  return `${name} (${task}${final ? "the swarm's final result" : "accepted"})`;
+}
+
+/**
+ * What a swarm's state means for the caller, and when to look again. `shown` says whether the final result could be
+ * read, so the reply says where it is either way.
+ */
+export function swarmGuidance(view: Record<string, unknown>, config: Pick<Config, "terms">, shown = true): Guidance {
+  const members = Array.isArray(view.members) ? view.members.map(fields) : [];
+  const combine = view.combine === undefined ? undefined : fields(view.combine);
+  const all = [...members, ...(combine ? [combine] : [])];
+  const wait = (retryAfterSeconds: number, next: string): Guidance => ({ done: false, next, retryAfterSeconds });
+  const said = typeof view.reason === "string" && view.reason.trim() ? view.reason.trim().replace(/[.!?]+$/, "") : undefined;
+  switch (view.state) {
+    case "failed":
+      return { done: true, next: `The payment did not settle, so nothing was charged and no member was posted.${said ? ` ${said}.` : ""} You can hire the swarm again.` };
+    case "paying":
+    case "paid":
+      return wait(20, "The payment is settling and the members are being posted as tasks.");
+    case "unconfirmed":
+      return wait(30, "The payment may have gone through; BrainChain is checking it against the chain. Do not hire the swarm again.");
+  }
+  const split = view.mode === "split";
+  const count = members.length;
+  const results = all.some((member) => typeof member.result === "string");
+
+  if (view.state === "done") {
+    const final = pickOf(view, members, combine);
+    const sure = typeof view.confidence === "number" ? ` with ${percent(view.confidence)} confidence` : "";
+    const because = said ? `: ${said}` : "";
+    const link = final?.result ?? view.result;
+    const where = shown ? "It follows this summary." : typeof link === "string" ? `It is at ${link}.` : "";
+    let outcome: string;
+    if (final && split) outcome = `The combined result was accepted, and BrainChain recorded it as the swarm's final result${sure}${because}. ${where}`;
+    else if (final) outcome = `BrainChain picked answer ${Number(final.index) + 1} of ${count}${typeof final.taskId === "string" ? ` (task ${final.taskId})` : ""}${sure}${because}. It is the swarm's final result. ${where}`;
+    else if (split && typeof view.unposted === "string") outcome = `${sentence(view.unposted)} So the swarm has no final result.${results ? " The accepted parts follow this summary." : ""}`;
+    else if (split) outcome = `The combined result was not accepted, so the swarm has no final result${because}.${results ? " The accepted parts follow this summary." : ""}`;
+    else outcome = `No answer was accepted, so BrainChain picked none${because}.`;
+    const decision = fields(view.decision);
+    const recorded = typeof decision.id === "string" ? ` The outcome is recorded on BrainChain as decision ${decision.id}.` : "";
+    const refunding = all.filter((member) => member.state === "refunding").length;
+    const owed = refunding === 0 ? "" : ` ${refunding === 1 ? "One member's refund is" : `${refunding} members' refunds are`} on the way to the paying wallet; brainchain_get_task reads each member's order and its refund transaction.`;
+    const failed = all.filter((member) => member.state === "refund-failed").map((member) => member.order);
+    const stuck = failed.length === 0 ? "" : ` The refund for ${failed.join(" and ")} could not be sent automatically: write to hello@usebrainchain.com with that order id.`;
+    return { done: true, next: `${outcome}${recorded}${owed}${stuck}` };
+  }
+
+  const unit = split ? "parts" : "answers";
+  const settled = members.filter(memberSettled).length;
+  const accepted = members.filter((member) => member.state === "paid-out").length;
+  let next: string;
+  if (combine && !memberSettled(combine)) next = `Every part has settled, ${accepted} of ${count} accepted, and one more agent is combining the accepted parts.`;
+  else if (all.length > 0 && all.every(memberSettled)) next = "Every member has settled, and BrainChain is recording the swarm's outcome.";
+  else {
+    const then = split ? "Once every part has settled, one more agent combines the accepted parts." : "Once every answer has settled, BrainChain picks the strongest accepted one.";
+    next = `${settled} of ${count} ${unit} have settled, ${accepted} of them accepted. ${then} A member settles when its dispute window closes, ${config.terms.finalAfter} after grading.`;
+  }
+  const waits = all.filter((member) => !memberSettled(member) && typeof member.state === "string" && ORDER_STATES.has(member.state)).map((member) => guidance({ ...member, network: view.network }, config).retryAfterSeconds ?? 60);
+  const retry = waits.length === 0 ? 60 : Math.min(900, Math.max(30, Math.min(...waits)));
+  return wait(retry, `${next}${results ? " Accepted results so far follow this summary." : ""}`);
 }

@@ -1,0 +1,531 @@
+import { recoverMessageAddress } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { describe, expect, it } from "vitest";
+
+import { resolveConfig } from "./config.js";
+import { createDesk, orderIdOf, PaymentRefused, swarmGuidance } from "./payments.js";
+import { callTool, checkSwarm, GET_SWARM_NAME, HIRE_SWARM_NAME } from "./tools.js";
+
+// Anvil's second and third default accounts: public test keys that hold nothing anywhere.
+const signer = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
+const stranger = privateKeyToAccount("0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a");
+const config = resolveConfig({ BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAY_ON: "robinhood" });
+const PRICE = 1_000_000n;
+const SWARMS = `${config.desk}/x402/swarms`;
+const levels = ["Fitting and explained", "Fitting", "Unfitting"];
+const bestOf = { title: "Name a notes app", mode: "best_of", levels, brief: "Suggest one name and say why it fits.", size: 3, budget_usd: 3 };
+const split = {
+  title: "Write a launch note",
+  mode: "split",
+  levels,
+  parts: [{ brief: "Write the opening paragraph." }, { brief: "Write the feature list." }, { brief: "Write the closing paragraph.", title: "The close" }],
+  combine: "Join the parts into one note, in order.",
+  budget_usd: "4.00",
+};
+
+interface Swarm {
+  id: string;
+  body: Record<string, unknown>;
+  tasks: number;
+  state: string;
+  payer: string;
+}
+
+interface Script {
+  /** Distinct agents the desk can hire; null until it has read which it can. */
+  pool?: number | null;
+  /** Agents among them that the paying wallet runs, which the desk counts out once it knows the payer. */
+  payerRuns?: number;
+  /** A reason the desk refuses every swarm with, as its parser would. */
+  refuse?: string;
+  /** What a fresh payment is answered with. */
+  settle?: "accepted" | "unconfirmed" | "processing";
+  /** One task's price in each 402 the desk sends, counted from 0. */
+  price?: (challenge: number) => bigint;
+  /** A swarm as the desk reads it, by how many times it has been read. */
+  view?: (swarm: Swarm, read: number) => Record<string, unknown>;
+  /** Accepted results by their record URL. */
+  records?: Record<string, string>;
+}
+
+const json = (status: number, body: unknown, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+
+/**
+ * A desk that takes swarms as brainchain-app's does: a 402 quote for one task's price per task, 400, 409 and 503
+ * refusals before payment, 202 or 502 to a payment, one swarm per payment, and a read only the payer's signature opens.
+ */
+function swarmDesk(script: Script = {}) {
+  const posts: { body: Record<string, unknown>; paid: boolean }[] = [];
+  const payments: { accepted: { amount: string; payTo: string }; payload: Record<string, unknown> }[] = [];
+  const reads: { id: string; reader: string }[] = [];
+  const swarms = new Map<string, Swarm>();
+  const pool = script.pool === undefined ? 10 : script.pool;
+  let challenges = 0;
+  const answered = (swarm: Swarm) => ({ order: swarm.id, status: `/x402/swarms/${swarm.id}`, state: swarm.state, tasks: swarm.tasks });
+
+  const count = (body: Record<string, unknown>): number | string => {
+    if (script.refuse) return script.refuse;
+    if (body.mode === "split") return (body.parts as unknown[]).length + 1;
+    if (body.mode === "best_of") return body.size as number;
+    return 'mode must be "split" or "best_of".';
+  };
+  const poolRefusal = (body: Record<string, unknown>, tasks: number, payer?: string) => {
+    if (pool === null) return json(503, { error: "BrainChain has not yet read which agents it can hire. Nothing was charged; try again in a minute." });
+    const distinct = pool - (payer ? (script.payerRuns ?? 0) : 0);
+    if (distinct >= tasks + 1) return undefined;
+    const most = distinct - 1 - (body.mode === "split" ? 1 : 0);
+    const unit = body.mode === "split" ? "parts" : "answers";
+    const room = most >= 2 ? ` It can take ${most} ${unit} at most now.` : " It cannot take a swarm just now; try again later.";
+    return json(409, {
+      error: `This swarm needs ${tasks} different agents, and one more so that every hire is a choice. BrainChain can hire ${distinct} for it now${payer ? ", leaving out any the paying wallet runs" : ""}.${room} Nothing was charged.`,
+    });
+  };
+  const challenge = (tasks: number) => {
+    const price = (script.price ?? (() => PRICE))(challenges++);
+    const required = {
+      x402Version: 2,
+      error: "Payment required",
+      resource: { url: SWARMS, description: "A BrainChain swarm", mimeType: "application/json" },
+      accepts: [{ scheme: "exact", network: config.network, amount: String(price * BigInt(tasks)), asset: config.asset, payTo: config.payTo, maxTimeoutSeconds: 300, extra: { assetTransferMethod: "permit2" } }],
+    };
+    return json(402, {}, { "payment-required": Buffer.from(JSON.stringify(required)).toString("base64") });
+  };
+
+  async function read(request: Request, id: string): Promise<Response> {
+    const swarm = swarms.get(id);
+    if (!swarm) return json(404, { error: "No swarm with that id." });
+    const signature = request.headers.get("x-brainchain-signature");
+    const expiry = request.headers.get("x-brainchain-expires");
+    if (!signature || !expiry) return json(401, { error: "A swarm is read only by the wallet that paid for it." });
+    const expires = Number(expiry);
+    const now = Math.floor(Date.now() / 1000);
+    if (expires <= now) return json(401, { error: "The signature expired." });
+    if (expires > now + 24 * 3600) return json(400, { error: "The expiry may be at most 24 hours ahead." });
+    // The five lines brainchain-app's swarmReadMessage signs, written out here so a change on either side shows.
+    const message = `BrainChain read v1\nchain 274630\norder ${id}\nroute GET /x402/swarms/${id}\nexpires ${expires}`;
+    const reader = await recoverMessageAddress({ message, signature: signature as `0x${string}` });
+    reads.push({ id, reader });
+    if (reader.toLowerCase() !== swarm.payer.toLowerCase()) return json(403, { error: "Only the wallet that paid reads this swarm." });
+    const view = script.view?.(swarm, reads.filter((r) => r.id === id).length - 1);
+    if (view?.state) swarm.state = String(view.state);
+    return json(200, { order: id, state: swarm.state, mode: swarm.body.mode, title: swarm.body.title, tasks: swarm.tasks, network: config.network, members: [], ...view });
+  }
+
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/records/")) {
+      const text = script.records?.[url.href];
+      return text === undefined ? new Response("gone", { status: 404 }) : new Response(text);
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/x402/swarms/")) return read(request, url.pathname.slice("/x402/swarms/".length));
+    if (request.method !== "POST" || url.pathname !== "/x402/swarms") return json(404, { error: "Not found." });
+
+    const body = (await request.json()) as Record<string, unknown>;
+    const header = request.headers.get("payment-signature");
+    posts.push({ body, paid: header !== null });
+    const payment = header ? (JSON.parse(Buffer.from(header, "base64").toString("utf8")) as (typeof payments)[number]) : undefined;
+    // A payment already seen is answered from its swarm and never settled again.
+    if (payment) {
+      const known = swarms.get(orderIdOf(payment));
+      if (known?.state === "paying") return json(409, { error: "This payment is already being processed.", order: known.id, status: `/x402/swarms/${known.id}` });
+      if (known && known.state !== "failed") return json(known.state === "unconfirmed" ? 502 : 202, answered(known));
+    }
+    const tasks = count(body);
+    if (typeof tasks === "string") return json(400, { error: tasks });
+    const cost = PRICE * BigInt(tasks);
+    if (body.budget_usd !== undefined && cost > BigInt(Math.round(Number(body.budget_usd) * 1e6))) {
+      return json(400, { error: `This swarm pays for ${tasks} tasks at 1.00 USD each, ${Number(cost) / 1e6}.00 USD in all, over the budget_usd of ${body.budget_usd}. Nothing was charged.` });
+    }
+    const early = poolRefusal(body, tasks);
+    if (early) return early;
+    if (!payment) return challenge(tasks);
+
+    // The facilitator settles only the amount this swarm's lane asks, to the desk's payee.
+    expect(payment.accepted).toMatchObject({ amount: String(cost), payTo: config.payTo });
+    const late = poolRefusal(body, tasks, signer.address);
+    if (late) return late;
+    payments.push(payment);
+    const id = orderIdOf(payment);
+    const swarm = { id, body, tasks, state: script.settle === "unconfirmed" ? "unconfirmed" : script.settle === "processing" ? "paying" : "paid", payer: signer.address };
+    swarms.set(id, swarm);
+    if (script.settle === "processing") return json(409, { error: "This payment is already being processed.", order: id, status: `/x402/swarms/${id}` });
+    if (script.settle === "unconfirmed") return json(502, { error: "The payment may have gone through and is being checked. Read the swarm at the status URL; do not pay again.", ...answered(swarm) });
+    return json(202, answered(swarm));
+  }) as typeof fetch;
+
+  return { fetchImpl, posts, payments, reads, swarms };
+}
+
+function desk(fetchImpl: typeof fetch, overrides: Partial<typeof config> = {}, options: { funds?: () => Promise<{ balance: bigint; allowance?: bigint }>; postTimeoutMs?: number } = {}) {
+  return createDesk({
+    config: { ...config, budget: 50_000_000n, ...overrides },
+    signer,
+    approveCommand: "npx -y brainchain-mcp approve",
+    fetch: fetchImpl,
+    postTimeoutMs: options.postTimeoutMs ?? 10_000,
+    swarmPollMs: 5,
+    ...(options.funds ? { funds: options.funds } : {}),
+  });
+}
+
+const text = (result: { content: unknown }) => (result.content as { text: string }[]).map((block) => block.text);
+
+describe("hiring a swarm", () => {
+  it("quotes the swarm, pays that exact price once to the payee it named, and returns the order", async () => {
+    const mock = swarmDesk();
+    const d = desk(mock.fetchImpl);
+    const reply = (await d.hireSwarm(checkSwarm(bestOf))) as Record<string, unknown>;
+
+    expect(mock.payments).toHaveLength(1);
+    const order = orderIdOf(mock.payments[0]!);
+    expect(reply).toMatchObject({ order, tasks: 3, state: "paid", price: "3 test USDG", statusUrl: `${SWARMS}/${order}` });
+    expect(reply.next).toMatch(/Read it with brainchain_get_swarm/);
+    expect(d.spent()).toBe(3_000_000n);
+    // The quote is asked without budget_usd, so the price is read whatever it is; the payment carries it, so the desk holds to it too.
+    expect(mock.posts.map(({ body, paid }) => [body.budget_usd, paid])).toEqual([
+      [undefined, false],
+      ["3", false],
+      ["3", true],
+    ]);
+    expect(mock.posts[0]!.body).toEqual({ mode: "best_of", title: bestOf.title, levels, brief: bestOf.brief, size: 3 });
+  });
+
+  it("sends a split as the desk reads it, with the combine as one more task", async () => {
+    const mock = swarmDesk();
+    const reply = (await desk(mock.fetchImpl).hireSwarm(checkSwarm(split))) as Record<string, unknown>;
+    expect(reply).toMatchObject({ tasks: 4, price: "4 test USDG" });
+    expect(mock.payments[0]!.accepted.amount).toBe("4000000");
+    expect(mock.posts[0]!.body).toEqual({ mode: "split", title: split.title, levels, parts: split.parts, combine: split.combine });
+  });
+
+  it("raises the payment cap to the swarm's quote and no further, and pays only the quoted amount", async () => {
+    // Four tasks at the default limit of 1 USD a task: the one payment is 4 USD, over the cap any single task has.
+    expect(config.maxPrice).toBe(1_000_000n);
+    const quoted = swarmDesk();
+    await desk(quoted.fetchImpl).hireSwarm(checkSwarm(split));
+    expect(quoted.payments.map((p) => p.accepted.amount)).toEqual(["4000000"]);
+
+    // The price moves between the quote and the payment: up, past the quote, or down to less than it. Neither is signed.
+    for (const later of [1_200_000n, 900_000n]) {
+      const moved = swarmDesk({ price: (n) => (n === 0 ? PRICE : later) });
+      const d = desk(moved.fetchImpl);
+      const refusal = d.hireSwarm(checkSwarm({ ...split, budget_usd: 10 }));
+      await expect(refusal).rejects.toThrow(/Hire the swarm again to read its price anew\. Nothing was charged\.$/);
+      expect(moved.payments).toHaveLength(0);
+      expect(moved.posts.filter((p) => p.paid)).toHaveLength(0);
+      expect(d.spent()).toBe(0n);
+    }
+  });
+
+  it("refuses a swarm over budget_usd, the budget, the daily limit, the price limit or the wallet's funds before signing anything", async () => {
+    const cases: [Partial<typeof config>, Parameters<typeof desk>[2], Record<string, unknown>, RegExp][] = [
+      [{}, {}, { ...bestOf, budget_usd: "2.50" }, /^This swarm costs 3 test USDG for 3 tasks, over the budget_usd of 2\.5, so nothing was signed\. Nothing was charged\. Hire it again with budget_usd of at least 3, or with fewer answers\.$/],
+      [{ budget: 2_000_000n }, {}, bestOf, /^This swarm costs 3 test USDG for 3 tasks, more than this server may still spend, so nothing was signed\. This server has already signed payments for 0 of its 2 test USDG budget\./],
+      [{ maxPrice: 500_000n }, {}, bestOf, /1 test USDG a task, above the 0\.5 test USDG this server pays for one task \(BRAINCHAIN_MAX_PRICE_UNITS\), so nothing was signed\./],
+      [{}, { funds: async () => ({ balance: 2_000_000n, allowance: 10_000_000n }) }, bestOf, /the paying wallet holds 2 on Robinhood Chain testnet, so nothing was signed\. Nothing was charged\. Send at least 1 test USDG to 0x[0-9a-fA-F]{40} on Robinhood Chain testnet, or hire fewer answers\.$/],
+      [{}, { funds: async () => ({ balance: 10_000_000n, allowance: 1_000_000n }) }, bestOf, /Permit2 may spend only 1 of this wallet's test USDG, so nothing was signed\./],
+    ];
+    for (const [overrides, options, input, message] of cases) {
+      const mock = swarmDesk();
+      const d = desk(mock.fetchImpl, overrides, options);
+      const refusal = d.hireSwarm(checkSwarm(input));
+      await expect(refusal).rejects.toBeInstanceOf(PaymentRefused);
+      await expect(refusal).rejects.toThrow(message);
+      // Only the quote was asked for.
+      expect(mock.posts).toEqual([{ body: expect.not.objectContaining({ budget_usd: expect.anything() }), paid: false }]);
+      expect(mock.payments).toHaveLength(0);
+      expect(d.spent()).toBe(0n);
+    }
+  });
+
+  it("reads a swarm the desk answered 502 for until it settles, and never pays for it twice", async () => {
+    const mock = swarmDesk({ settle: "unconfirmed", view: (_swarm, read) => ({ state: read < 2 ? "unconfirmed" : "paid" }) });
+    const d = desk(mock.fetchImpl);
+    const reply = (await d.hireSwarm(checkSwarm(bestOf))) as Record<string, unknown>;
+    const order = orderIdOf(mock.payments[0]!);
+    expect(reply).toMatchObject({ order, state: "paid", tasks: 3, price: "3 test USDG" });
+    expect(reply).not.toHaveProperty("possiblyCharged");
+    expect(mock.payments).toHaveLength(1);
+    expect(mock.posts.filter((p) => p.paid)).toHaveLength(1);
+    // Every read was signed by the wallet that paid.
+    expect(mock.reads.map((r) => r.reader)).toEqual([signer.address, signer.address, signer.address]);
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("returns a swarm still being checked as possibly charged, and the same swarm asked again returns it unpaid", async () => {
+    for (const settle of ["unconfirmed", "processing"] as const) {
+      const mock = swarmDesk({ settle, view: () => ({ state: settle === "processing" ? "paying" : "unconfirmed" }) });
+      const d = desk(mock.fetchImpl, {}, { postTimeoutMs: 150 });
+      const first = (await d.hireSwarm(checkSwarm(bestOf))) as Record<string, unknown>;
+      const order = orderIdOf(mock.payments[0]!);
+      expect(first).toMatchObject({ order, state: "unconfirmed", possiblyCharged: true, retryAfterSeconds: 30 });
+      expect(first.error).toMatch(/Read this swarm with brainchain_get_swarm; do not hire it again\.$/);
+      expect(await d.hireSwarm(checkSwarm(bestOf))).toMatchObject({ order, possiblyCharged: true, duplicate: true });
+      expect(mock.payments).toHaveLength(1);
+      expect(mock.posts.filter((p) => p.paid)).toHaveLength(1);
+      expect(d.spent()).toBe(3_000_000n);
+    }
+  });
+
+  it("frees the budget for a payment that did not settle, and lets the same swarm be hired again", async () => {
+    const script: Script = { settle: "unconfirmed", view: () => ({ state: "failed", reason: "The payment was not settled on chain." }) };
+    const mock = swarmDesk(script);
+    const d = desk(mock.fetchImpl);
+    await expect(d.hireSwarm(checkSwarm(bestOf))).rejects.toThrow(
+      "The payment did not settle, so nothing was charged and no swarm was hired. The payment was not settled on chain. Hire the swarm again.",
+    );
+    expect(d.spent()).toBe(0n);
+    script.settle = "accepted";
+    expect(await d.hireSwarm(checkSwarm(bestOf))).not.toHaveProperty("duplicate");
+    expect(mock.payments).toHaveLength(2);
+    expect(d.spent()).toBe(3_000_000n);
+  });
+
+  it("keeps swarms apart from tasks and from each other when it spots a repeat", async () => {
+    const mock = swarmDesk();
+    const tasks: unknown[] = [];
+    const d = desk(((input: RequestInfo | URL, init?: RequestInit) => {
+      if ((input instanceof Request ? input.url : String(input)).includes("/x402/tasks")) {
+        tasks.push(input);
+        return Promise.resolve(json(400, { error: "Not in this test." }));
+      }
+      return mock.fetchImpl(input, init);
+    }) as typeof fetch);
+    const first = (await d.hireSwarm(checkSwarm(bestOf))) as Record<string, unknown>;
+    expect(await d.hireSwarm(checkSwarm(bestOf))).toEqual({ ...first, duplicate: true });
+    // budget_usd is what the agent will pay, not what it hires, so a higher one is still the same swarm.
+    expect(await d.hireSwarm(checkSwarm({ ...bestOf, budget_usd: 5 }))).toMatchObject({ order: first.order, duplicate: true });
+    expect(mock.payments).toHaveLength(1);
+    // Another size, or the same brief as a task of its own, is a new hire.
+    await d.hireSwarm(checkSwarm({ ...bestOf, size: 2 }));
+    expect(mock.payments).toHaveLength(2);
+    await d.post({ title: bestOf.title, brief: bestOf.brief, levels }).catch(() => undefined);
+    expect(tasks.length).toBeGreaterThan(0);
+  });
+
+  it("names the desk's refusals as tool errors that say what to do, with nothing charged", async () => {
+    const call = async (script: Script, input: Record<string, unknown>) => {
+      const mock = swarmDesk(script);
+      const d = desk(mock.fetchImpl);
+      const result = await callTool(d, HIRE_SWARM_NAME, input);
+      expect(result.isError).toBe(true);
+      expect(mock.payments).toHaveLength(0);
+      expect(d.spent()).toBe(0n);
+      return JSON.parse(text(result)[0]!) as Record<string, unknown>;
+    };
+
+    const invalid = await call({ refuse: "A swarm's briefs cannot seal an answer key. Post that task on its own at /x402/tasks." }, bestOf);
+    expect(invalid.error).toBe("A swarm's briefs cannot seal an answer key. Post that task on its own at /x402/tasks. Nothing was charged. Change what it names and hire the swarm again.");
+
+    const answers = await call({ pool: 4 }, { ...bestOf, size: 5, budget_usd: 5 });
+    expect(answers).toEqual({
+      error:
+        "This swarm needs 5 different agents, and one more so that every hire is a choice. BrainChain can hire 4 for it now. It can take 3 answers at most now. Nothing was charged. Hire it again with size 3 or less, or later.",
+      canTake: 3,
+    });
+    const parts = await call({ pool: 4 }, split);
+    expect(parts).toMatchObject({ canTake: 2 });
+    expect(parts.error).toMatch(/It can take 2 parts at most now\. Nothing was charged\. Split the job into at most 2 parts and hire it again, or hire it later\.$/);
+    const none = await call({ pool: 2 }, bestOf);
+    expect(none).toMatchObject({ canTake: 0 });
+    expect(none.error).toMatch(/It cannot take a swarm just now; try again later\. Nothing was charged\. Hire it again later, or post the brief as a single task with brainchain_post_task\.$/);
+
+    const unread = await call({ pool: null }, bestOf);
+    expect(unread).toEqual({
+      error: "BrainChain has not yet read which agents it can hire. Nothing was charged; try again in a minute. Hire the swarm again after retryAfterSeconds.",
+      retryAfterSeconds: 60,
+    });
+
+    // Refused once the desk knows the payer, after the payment was signed: the desk cancels it, and the budget is freed.
+    const own = await call({ pool: 5, payerRuns: 2 }, bestOf);
+    expect(own).toMatchObject({ canTake: 2 });
+    expect(own.error).toMatch(/leaving out any the paying wallet runs\. It can take 2 answers at most now\. Nothing was charged\. Hire it again with size 2 or less, or later\.$/);
+  });
+
+  it("says a desk without swarms takes none, before signing", async () => {
+    const d = desk((async () => json(404, { error: "Not found." })) as typeof fetch);
+    await expect(d.hireSwarm(checkSwarm(bestOf))).rejects.toThrow(/does not take swarms, so nothing was signed\. Nothing was charged\./);
+  });
+});
+
+describe("reading a swarm", () => {
+  const board = "0x2b4aAf3c0B0E5B5c8b6b1cBd4e7b1c5d2f4a9E10";
+  const member = (i: number, state: string, extra: Record<string, unknown> = {}) => ({
+    order: `0x${String(i + 1).repeat(64)}`,
+    role: "entrant",
+    index: i,
+    title: bestOf.title,
+    state,
+    taskId: String(40 + i),
+    board,
+    status: `/x402/tasks/0x${String(i + 1).repeat(64)}`,
+    ...extra,
+  });
+  const record = (i: number) => `${config.desk}/records/0x${String(i + 5).repeat(64)}`;
+  const accepted = { task: { status: "graded", accepted: true } };
+
+  async function hired(script: Script) {
+    const mock = swarmDesk(script);
+    const d = desk(mock.fetchImpl);
+    const { order } = (await d.hireSwarm(checkSwarm(bestOf))) as { order: string };
+    return { mock, d, order };
+  }
+
+  it("reads once and answers at once unless asked to wait", async () => {
+    const { mock, d, order } = await hired({ view: () => ({ state: "running", members: [member(0, "posted"), member(1, "posted"), member(2, "posted")] }) });
+    const result = await callTool(d, GET_SWARM_NAME, { order });
+    expect(JSON.parse(text(result)[0]!)).toMatchObject({ order, state: "running", done: false, members: [{ accepted: null }, { accepted: null }, { accepted: null }] });
+    expect(mock.reads).toHaveLength(1);
+    for (const wait of [-1, 1.5, 181, "30"]) {
+      const refused = await callTool(d, GET_SWARM_NAME, { order, wait_seconds: wait });
+      expect(JSON.parse(text(refused)[0]!)).toEqual({ error: "wait_seconds must be a whole number of seconds from 0 to 180. Leave it out to read the swarm once." });
+    }
+    expect(mock.reads).toHaveLength(1);
+  });
+
+  it("signs each read with the wallet that paid and, asked to wait, reads until the swarm is done, with each member's outcome and the pick's result", async () => {
+    const running = [member(0, "posted"), member(1, "paid-out", { ...accepted, result: record(1) }), member(2, "posted")];
+    const done = [
+      member(0, "refunded", { refundReason: "The work did not reach the pass level.", refundTx: "0xfeed" }),
+      member(1, "paid-out", { ...accepted, result: record(1) }),
+      member(2, "paid-out", { ...accepted, result: record(2) }),
+    ];
+    const { mock, d, order } = await hired({
+      view: (_swarm, read) =>
+        read < 2
+          ? { state: "running", members: running }
+          : {
+              state: "done",
+              members: done,
+              decision: { id: "0x99", record: "https://example.org/decision" },
+              pick: { order: done[2]!.order, taskId: "42", board },
+              confidence: 0.87,
+              reason: "It names the app's purpose in one word",
+              result: record(2),
+            },
+      records: { [record(1)]: "Jotter", [record(2)]: "Margin" },
+    });
+
+    const result = await callTool(d, GET_SWARM_NAME, { order, wait_seconds: 5 });
+    expect(result.isError).toBe(false);
+    const [summary, ...results] = text(result);
+    const view = JSON.parse(summary!) as Record<string, unknown> & { members: Record<string, unknown>[] };
+    expect(view).toMatchObject({ order, state: "done", done: true, decision: { id: "0x99" }, result: record(2) });
+    // The reason and the confidence are the pick's, as the Python client reads them.
+    expect(view.pick).toEqual({ order: done[2]!.order, taskId: "42", board, reason: "It names the app's purpose in one word", confidence: 0.87 });
+    expect(view).not.toHaveProperty("reason");
+    expect(view).not.toHaveProperty("confidence");
+    expect(view.members.map((m) => m.accepted)).toEqual([false, true, true]);
+    expect(view.next).toBe(
+      "BrainChain picked answer 3 of 3 (task 42) with 87% confidence: It names the app's purpose in one word. It is the swarm's final result. It follows this summary. The outcome is recorded on BrainChain as decision 0x99.",
+    );
+    expect(view.members[2]).toMatchObject({ picked: true, next: "BrainChain accepted the work and the model was paid. The result follows this summary." });
+    expect(view.members[0]).toMatchObject({ refundReason: "The work did not reach the pass level.", next: expect.stringContaining("refunded") });
+    expect(view.members[0]).not.toHaveProperty("picked");
+    // The final result comes first and whole, then every other accepted one.
+    expect(results).toEqual(["Answer 3 of 3 (task 42, the swarm's final result)\n\nMargin", "Answer 2 of 3 (task 41, accepted)\n\nJotter"]);
+    // Three reads, each signed by the payer for this swarm's route.
+    expect(mock.reads.filter((r) => r.id === order).map((r) => r.reader)).toEqual(Array(3).fill(signer.address));
+  });
+
+  it("answers with what is so far when the wait runs out, and when to read again", async () => {
+    const { mock, d, order } = await hired({ view: () => ({ state: "running", members: [member(0, "posted"), member(1, "paid-out", accepted), member(2, "posted")] }) });
+    const started = Date.now();
+    const read = (await d.getSwarm(order, 0.3)) as Record<string, unknown>;
+    expect(Date.now() - started).toBeGreaterThanOrEqual(290);
+    // One signature serves every read of the wait.
+    expect(new Set(mock.reads.map((r) => r.id)).size).toBe(1);
+    expect(mock.reads.length).toBeGreaterThan(2);
+    expect(read).toMatchObject({ state: "running", done: false });
+    expect(read.next).toMatch(/^1 of 3 answers have settled, 1 of them accepted\. Once every answer has settled, BrainChain picks the strongest accepted one\./);
+    expect(read.retryAfterSeconds).toBeGreaterThanOrEqual(30);
+  });
+
+  it("reads a split's combine as its final result", async () => {
+    const parts = [0, 1, 2].map((i) => ({ ...member(i, "paid-out", { ...accepted, result: record(i) }), role: "part", title: `Part ${i + 1}` }));
+    const combine = { ...member(3, "paid-out", { ...accepted, result: record(3) }), role: "combine", title: split.title };
+    const mock = swarmDesk({
+      view: () => ({ state: "done", mode: "split", decision: { id: "0x97", record: "https://example.org/d" }, members: parts, combine, pick: { order: combine.order, taskId: combine.taskId, board }, confidence: 1, reason: "The combine was accepted", result: record(3) }),
+      records: { [record(0)]: "Open.", [record(1)]: "Features.", [record(2)]: "Close.", [record(3)]: "The whole note." },
+    });
+    const d = desk(mock.fetchImpl);
+    const { order } = (await d.hireSwarm(checkSwarm(split))) as { order: string };
+    const [summary, ...results] = text(await callTool(d, GET_SWARM_NAME, { order }));
+    expect(JSON.parse(summary!)).toMatchObject({ done: true, combine: { picked: true } });
+    expect(JSON.parse(summary!).next).toMatch(/^The combined result was accepted, and BrainChain recorded it as the swarm's final result with 100% confidence: The combine was accepted\. It follows this summary\./);
+    expect(results[0]).toBe(`Combined result: ${split.title} (task 43, the swarm's final result)\n\nThe whole note.`);
+    expect(results.slice(1)).toEqual(["Part 1 of 3: Part 1 (task 40, accepted)\n\nOpen.", "Part 2 of 3: Part 2 (task 41, accepted)\n\nFeatures.", "Part 3 of 3: Part 3 (task 42, accepted)\n\nClose."]);
+  });
+
+  it("says when another wallet paid, when the id is not a swarm, and when the desk is busy", async () => {
+    const { mock, order } = await hired({ view: () => ({ state: "running" }) });
+    const other = createDesk({ config: { ...config, budget: 50_000_000n }, signer: stranger, approveCommand: "unused", fetch: mock.fetchImpl, swarmPollMs: 5 });
+    await expect(other.getSwarm(order)).rejects.toThrow(`This swarm was paid by another wallet, and only the wallet that paid can read it. This server signs with ${stranger.address}.`);
+    expect(mock.reads.at(-1)!.reader).toBe(stranger.address);
+
+    const d = desk(mock.fetchImpl);
+    await expect(d.getSwarm(`0x${"cd".repeat(32)}`)).rejects.toThrow("The desk has no swarm with this id. Check the id: it must be one that brainchain_hire_swarm returned.");
+    // A swarm's id given to the task read is pointed back here.
+    const { order: hire } = (await d.hireSwarm(checkSwarm(bestOf))) as { order: string };
+    await expect(d.get(hire)).rejects.toThrow("This id is a swarm, not a task's order. Read it with brainchain_get_swarm.");
+
+    const busy = desk((async () => json(503, { error: "Busy." }, { "retry-after": "12" })) as typeof fetch);
+    expect(await busy.getSwarm(order)).toMatchObject({ order, done: false, retryAfterSeconds: 12 });
+  });
+
+  it("gives a pick with no task when nothing passed, and the reason a swarm failed", async () => {
+    const none = await hired({
+      view: () => ({ state: "done", members: [0, 1, 2].map((i) => member(i, "refunded")), decision: { id: "0x98", record: "https://example.org/d" }, confidence: 0.9, reason: "No answer reached the pass level" }),
+    });
+    const read = (await none.d.getSwarm(none.order)) as Record<string, unknown>;
+    expect(read.pick).toEqual({ taskId: null, reason: "No answer reached the pass level", confidence: 0.9 });
+    expect(read.next).toMatch(/^No answer was accepted, so BrainChain picked none: No answer reached the pass level\./);
+
+    const failed = await hired({ view: () => ({ state: "failed", reason: "The payment was refused on chain." }) });
+    const gone = (await failed.d.getSwarm(failed.order)) as Record<string, unknown>;
+    expect(gone).toMatchObject({ state: "failed", failure: "The payment was refused on chain.", done: true });
+    expect(gone).not.toHaveProperty("pick");
+    expect(gone).not.toHaveProperty("reason");
+    // A swarm whose payment failed was never charged.
+    expect(failed.d.spent()).toBe(0n);
+  });
+
+  it("checks the order id before signing anything", async () => {
+    const mock = swarmDesk();
+    const result = await callTool(desk(mock.fetchImpl), GET_SWARM_NAME, { order: "0x12" });
+    expect(result.isError).toBe(true);
+    expect(mock.reads).toHaveLength(0);
+  });
+});
+
+describe("swarm guidance", () => {
+  it("counts settled members while a swarm runs, and names refunds still owed once it is done", () => {
+    const terms = config;
+    const members = [{ state: "paid-out" }, { state: "refunding" }, { state: "posted" }];
+    expect(swarmGuidance({ state: "running", mode: "best_of", members }, terms).next).toMatch(/^2 of 3 answers have settled, 1 of them accepted\./);
+    const done = swarmGuidance({ state: "done", mode: "best_of", members: [{ state: "refunding", order: "0x01" }, { state: "refund-failed", order: "0x02" }] }, terms);
+    expect(done).toMatchObject({ done: true });
+    expect(done.next).toBe(
+      "No answer was accepted, so BrainChain picked none. One member's refund is on the way to the paying wallet; brainchain_get_task reads each member's order and its refund transaction. The refund for 0x02 could not be sent automatically: write to hello@usebrainchain.com with that order id.",
+    );
+    expect(swarmGuidance({ state: "unconfirmed" }, terms)).toMatchObject({ done: false, retryAfterSeconds: 30 });
+    expect(swarmGuidance({ state: "failed" }, terms).next).toMatch(/nothing was charged/);
+  });
+});
+
+describe("the swarm tool's input", () => {
+  it("takes levels as brainchain_post_task does, and leaves out the other mode's fields", () => {
+    expect(() => checkSwarm({ ...bestOf, levels: undefined })).toThrow("levels is required.");
+    expect(() => checkSwarm({ ...bestOf, levels: ["Good", "Good"] })).toThrow(/levels/);
+    expect(() => checkSwarm({ ...bestOf, parts: split.parts })).toThrow("parts is not for a best_of swarm, which takes brief and size.");
+    expect(() => checkSwarm({ ...split, size: 3 })).toThrow("size is not for a split swarm, which takes parts and combine.");
+    expect(() => checkSwarm({ ...bestOf, size: 6 })).toThrow("size must be a whole number of answers from 2 to 5.");
+    expect(() => checkSwarm({ ...split, parts: [{ brief: "Only one." }] })).toThrow("parts must list 2 to 5 parts; this lists 1.");
+    expect(() => checkSwarm({ ...split, parts: [{ brief: "A" }, { brief: "B", private: true }] })).toThrow("parts[1] takes only brief, title and levels, not private.");
+    expect(() => checkSwarm({ ...bestOf, budget_usd: undefined })).toThrow(/budget_usd is required/);
+    expect(() => checkSwarm({ ...bestOf, budget_usd: "3.0000001" })).toThrow(/at most 6 decimals/);
+    expect(() => checkSwarm({ ...bestOf, private: true })).toThrow(/private/);
+    expect(checkSwarm({ ...split, budget_usd: "4.5" })).toMatchObject({ mode: "split", tasks: 4, budget: 4_500_000n });
+  });
+});
