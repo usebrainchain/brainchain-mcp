@@ -1170,8 +1170,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     } catch {
       throw new Error("The desk's payment request could not be read. Try again in a minute. Nothing was charged.");
     }
-    const offer = ours(offers).find((o) => typeof o.amount === "string" && /^[1-9]\d{0,29}$/.test(o.amount));
+    const kept = ours(offers);
+    const offer = kept.find((o) => typeof o.amount === "string" && /^[1-9]\d{0,29}$/.test(o.amount));
     if (offer) return offer as Pin & Offer;
+    if (kept.length > 0) throw new Error("The desk's quote for the swarm has no amount this server can read, so nothing was signed. Nothing was charged. Try again in a minute.");
     const elsewhere = offers.filter((o) => o.network === config.network && typeof o.payTo === "string");
     if (elsewhere.length === 0) throw new Error(`The desk does not take payment for a swarm on ${config.chain} (${config.network}). Check BRAINCHAIN_NETWORK and BRAINCHAIN_PAY_ON. Nothing was charged.`);
     throw new Error(`The desk asked to be paid on terms this server does not accept: ${refusedTerms(elsewhere as { payTo: string; maxTimeoutSeconds: unknown }[])} Nothing was charged.`);

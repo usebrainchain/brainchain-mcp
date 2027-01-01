@@ -350,6 +350,20 @@ describe("hiring a swarm", () => {
     expect(own.error).toMatch(/leaving out any the paying wallet runs\. It can take 2 answers at most now\. Nothing was charged\. Hire it again with size 2 or less, or later\.$/);
   });
 
+  it("says a quote with an amount it cannot read is the desk's to fix, not a payee or a timeout it refused", async () => {
+    const quoting = (offer: Record<string, unknown>) => {
+      const required = { x402Version: 2, accepts: [{ scheme: "exact", network: config.network, asset: config.asset, payTo: config.payTo, maxTimeoutSeconds: 300, ...offer }] };
+      return desk((async () => json(402, {}, { "payment-required": Buffer.from(JSON.stringify(required)).toString("base64") })) as typeof fetch);
+    };
+    for (const amount of ["0", "1.5", "-3", "", undefined, 3_000_000]) {
+      await expect(quoting({ amount }).hireSwarm(checkSwarm(bestOf))).rejects.toThrow(
+        "The desk's quote for the swarm has no amount this server can read, so nothing was signed. Nothing was charged. Try again in a minute.",
+      );
+    }
+    const elsewhere = "0x000000000000000000000000000000000000dEaD";
+    await expect(quoting({ amount: "3000000", payTo: elsewhere }).hireSwarm(checkSwarm(bestOf))).rejects.toThrow(`it named ${elsewhere} as the payee, and this server pays only ${config.payTo}.`);
+  });
+
   it("says a desk without swarms takes none, before signing, and what to post instead", async () => {
     const d = desk((async () => json(404, { error: "Not found." })) as typeof fetch);
     await expect(d.hireSwarm(checkSwarm(bestOf))).rejects.toThrow(/does not take swarms, so nothing was signed\. Nothing was charged\. Post the brief as a single task with brainchain_post_task instead\.$/);
