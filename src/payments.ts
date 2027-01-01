@@ -1694,7 +1694,12 @@ export function swarmGuidance(view: Record<string, unknown>, config: Pick<Config
   const accepted = members.filter((member) => member.state === "paid-out").length;
   let next: string;
   if (combine && !memberSettled(combine)) next = `Every part has settled, ${accepted} of ${count} accepted, and one more agent is combining the accepted parts.`;
-  else if (all.length > 0 && all.every(memberSettled)) next = "Every member has settled, and BrainChain is recording the swarm's outcome.";
+  else if (split && !combine && count > 0 && members.every(memberSettled)) {
+    next =
+      accepted > 0
+        ? `Every part has settled, ${accepted} of ${count} accepted, and BrainChain is posting the combine for one more agent to put the accepted parts together.`
+        : "Every part has settled and none was accepted, so there is nothing to combine: BrainChain refunds the combine and records the swarm's outcome.";
+  } else if (all.length > 0 && all.every(memberSettled)) next = "Every member has settled, and BrainChain is recording the swarm's outcome.";
   else {
     const then = split ? "Once every part has settled, one more agent combines the accepted parts." : "Once every answer has settled, BrainChain picks the strongest accepted one.";
     next = `${settled} of ${count} ${unit} have settled, ${accepted} of them accepted. ${then} A member settles when its dispute window closes, ${config.terms.finalAfter} after grading.`;

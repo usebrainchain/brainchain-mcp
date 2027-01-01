@@ -604,6 +604,20 @@ describe("swarm guidance", () => {
       "No answer was accepted, so BrainChain picked none. One member's refund is on the way to the paying wallet; brainchain_get_task reads each member's order and its refund transaction. The refund for 0x02 could not be sent automatically: write to hello@usebrainchain.com with that order id.",
     );
     expect(swarmGuidance({ state: "unconfirmed" }, terms)).toMatchObject({ done: false, retryAfterSeconds: 30 });
+  });
+
+  it("says a split whose parts have all settled is waiting on its combine, not on its outcome", () => {
+    const terms = config;
+    const parts = [{ state: "paid-out" }, { state: "refunded" }, { state: "paid-out" }];
+    expect(swarmGuidance({ state: "running", mode: "split", members: parts }, terms).next).toBe(
+      "Every part has settled, 2 of 3 accepted, and BrainChain is posting the combine for one more agent to put the accepted parts together.",
+    );
+    expect(swarmGuidance({ state: "running", mode: "split", members: parts.map(() => ({ state: "refunded" })) }, terms).next).toBe(
+      "Every part has settled and none was accepted, so there is nothing to combine: BrainChain refunds the combine and records the swarm's outcome.",
+    );
+    expect(swarmGuidance({ state: "running", mode: "split", members: parts, combine: { state: "posted" } }, terms).next).toMatch(/^Every part has settled, 2 of 3 accepted, and one more agent is combining the accepted parts\./);
+    expect(swarmGuidance({ state: "running", mode: "split", members: parts, combine: { state: "paid-out" } }, terms).next).toBe("Every member has settled, and BrainChain is recording the swarm's outcome.");
+    expect(swarmGuidance({ state: "running", mode: "best_of", members: parts }, terms).next).toBe("Every member has settled, and BrainChain is recording the swarm's outcome.");
     expect(swarmGuidance({ state: "failed" }, terms).next).toMatch(/nothing was charged/);
   });
 });
