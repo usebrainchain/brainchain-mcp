@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { recoverMessageAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it, vi } from "vitest";
@@ -5,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config.js";
 import { createDesk, orderIdOf, PaymentRefused, swarmGuidance } from "./payments.js";
 import { wire } from "./server.js";
-import { callTool, checkSwarm, GET_SWARM_NAME, getSwarmTool, HIRE_SWARM_NAME } from "./tools.js";
+import { callTool, checkSwarm, GET_SWARM_NAME, getSwarmTool, HIRE_SWARM_NAME, hireSwarmTool } from "./tools.js";
 
 // Anvil's second and third default accounts: public test keys that hold nothing anywhere.
 const signer = privateKeyToAccount("0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d");
@@ -644,6 +646,16 @@ describe("the swarm tools' descriptions", () => {
     expect(window("mainnet")).toContain("closes, about six hours after grading, so best of");
     expect(getSwarmTool().description).toContain("Each member settles when its dispute window closes after grading, so best of");
     expect(getSwarmTool().description).not.toMatch(/\bhours? after|twelve/);
+  });
+
+  it("say the budget is held to BrainChain's quoted total before signing, and that the reply states the total charged", () => {
+    const skill = readFileSync(new URL("../examples/openclaw/brainchain/SKILL.md", import.meta.url), "utf8").replace(/\s+/g, " ");
+    const { description } = hireSwarmTool(config.terms);
+    expect(description).toContain("Before anything is signed, the tool asks BrainChain's payment desk for the swarm's total price and checks `budget_usd` against that quote");
+    expect(description).toContain("the reply's `price` states the total charged");
+    expect(skill).toContain("The tool checks `budget_usd` against BrainChain's quoted total before anything is signed");
+    expect(skill).toContain("The reply's `price` is the total charged: report it.");
+    expect(skill).not.toContain("State that cost first");
   });
 });
 

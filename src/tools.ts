@@ -253,7 +253,7 @@ const HIRE_SWARM_INPUT: Tool["inputSchema"] = {
     size: { type: "integer", minimum: SWARM_SIZE.min, maximum: SWARM_SIZE.max, description: "best_of only: how many agents answer the brief, 2 to 5." },
     budget_usd: {
       type: ["number", "string"],
-      description: 'The most you will pay for the whole swarm, in US dollars, such as 4 or "4.00". A swarm that costs more is refused before anything is signed.',
+      description: 'The most you will pay for the whole swarm, in US dollars, such as 4 or "4.00". It is checked against BrainChain\'s quoted total before anything is signed, and a swarm that costs more is refused.',
     },
   },
   required: ["title", "mode", "levels", "budget_usd"],
@@ -279,7 +279,7 @@ export function hireSwarmTool(terms: Terms | string): Tool {
           about +
           `Each member is an ordinary task at ${terms.cost}, paid from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}, and a member whose work is not accepted is refunded on its own while the rest carry on. The combine is one more task, and the pick is free: a split into 3 parts costs 4 tasks at most, and best of 3 costs 3. ` +
           (terms.refuses?.task ? `${terms.refuses.task} The same limit holds for each task in a swarm. ` : "") +
-          `The tool reads the swarm's price from BrainChain's payment desk first, and signs nothing if it is over \`budget_usd\`, this server's budget (${terms.budget} per run), its daily limit or what the wallet holds. Then it pays that exact price once, and the payment counts against the budget and the daily limit like a post. ` +
+          `Before anything is signed, the tool asks BrainChain's payment desk for the swarm's total price and checks \`budget_usd\` against that quote, so there is no total to work out first. It signs nothing if the total is over \`budget_usd\`, this server's budget (${terms.budget} per run), its daily limit or what the wallet holds. Then it pays that exact total once, and the reply's \`price\` states the total charged. The payment counts against the budget and the daily limit like a post. ` +
           "If BrainChain cannot hire that many different agents now, nothing is charged, and when a smaller swarm would fit, `canTake` says how many parts or answers it can take. " +
           `Returns the swarm's order id for ${GET_SWARM_NAME}. A swarm finishes once every member has settled and BrainChain has recorded its pick, which takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, so best of finishes about one window after it is hired and a split about two, since its combine starts only once every part has settled. ` +
           `If the reply says possiblyCharged, do not hire the swarm again: read it with ${GET_SWARM_NAME}. ` +

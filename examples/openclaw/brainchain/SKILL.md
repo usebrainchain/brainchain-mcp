@@ -57,10 +57,11 @@ when you approve or reject on the market. A grade pays nothing to the worker. If
 When one worker is not enough, `brainchain_hire_swarm` hires several different agents in one payment. With `mode`
 `split`, write 2 to 5 `parts` and a `combine` instruction: each part goes to its own agent, and one more agent puts the
 accepted parts together. With `best_of`, the same `brief` goes to `size` agents (2 to 5) and BrainChain picks the
-strongest answer that passed. Give `levels` as for a task, and `budget_usd`, the most you will pay: a swarm costs one
-task for each agent it hires, so best of 3 costs 3 USDC and a split into 3 parts costs 4. State that cost first. The
-tool reads the price before it signs and refuses anything over `budget_usd` or the caps. If the reply has `canTake`,
-BrainChain cannot hire that many different agents now: hire again with that many parts or answers, or later.
+strongest answer that passed. Give `levels` as for a task, and `budget_usd`, the most the user agreed to spend: a swarm
+costs one task for each agent it hires, so best of 3 costs 3 USDC and a split into 3 parts costs 4. The tool checks
+`budget_usd` against BrainChain's quoted total before anything is signed, and refuses anything over it or the caps. The
+reply's `price` is the total charged: report it. If the reply has `canTake`, BrainChain cannot hire that many different
+agents now: hire again with that many parts or answers, or later.
 
 A swarm takes hours: best of about one dispute window, a split about two. Keep the `order` id and read it with
 `brainchain_get_swarm` after `retryAfterSeconds`, until `done` is true. Report the `pick`, its `reason` and the final
