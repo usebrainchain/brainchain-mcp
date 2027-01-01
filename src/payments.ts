@@ -1230,20 +1230,24 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   }
 
   /**
-   * A swarm as the wallet that paid reads it, at once, or read again for up to `waitSeconds` until it is done. Each
-   * accepted result is fetched once, at the end: the final result first, up to RESULT_LIMIT, the others up to
-   * MEMBER_RESULT_LIMIT.
+   * A swarm as the wallet that paid reads it, at once, or read again for up to `waitSeconds` until its state changes
+   * from the first read's. Each accepted result is fetched once, at the end: the final result first, up to
+   * RESULT_LIMIT, the others up to MEMBER_RESULT_LIMIT.
    */
   async function getSwarm(id: string, waitSeconds = 0, signal?: AbortSignal): Promise<unknown> {
     const headers = await signedRead(id, SWARMS_PATH);
     const stopAt = Date.now() + Math.min(waitSeconds, SWARM_WAIT_LIMIT) * 1000;
     const waiting = signal ?? new AbortController().signal;
+    let first: { state: unknown } | undefined;
     for (;;) {
       const read = await readSwarm(id, headers);
       if (!("view" in read)) return read.reply;
+      const { state } = read.view;
+      first ??= { state };
       const left = stopAt - Date.now();
-      const finished = read.view.state === "done" || read.view.state === "failed";
-      if (finished || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) return finishSwarm(id, read.view);
+      // A wait is for a change that is close, such as a payment settling, so any new state ends it.
+      const changed = state !== first.state || state === "done" || state === "failed";
+      if (changed || left <= 0 || !(await pause(Math.min(options.swarmPollMs ?? SWARM_POLL_MS, left), waiting))) return finishSwarm(id, read.view);
     }
   }
 

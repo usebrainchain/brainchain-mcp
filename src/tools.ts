@@ -296,14 +296,14 @@ export function getSwarmTool(invalid?: string): Tool {
       `Read a swarm from ${HIRE_SWARM_NAME}: each member's state, task, whether it was accepted, refund reason and result, the combine, and once the swarm is done the \`pick\` with its reason and confidence (0 to 1; \`taskId\` is null when no work passed) and the final result. ` +
       "BrainChain answers a swarm only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
       "A swarm takes hours. Each member settles when its dispute window closes, about six hours after grading on mainnet and about one on testnet, so best of finishes about six hours after it is hired and a split about twelve, since its combine starts once every part has settled. " +
-      `The tool answers at once with where the swarm stands; \`next\` says what that means and \`retryAfterSeconds\` when to read again, until \`done\` is true. To wait for a change that is close, such as a payment settling, pass \`wait_seconds\`, at most ${SWARM_WAIT_LIMIT}; many clients give up on a call after about a minute. ` +
+      `The tool answers at once with where the swarm stands; \`next\` says what that means and \`retryAfterSeconds\` when to read again, until \`done\` is true. To wait for a change that is close, such as a payment settling, pass \`wait_seconds\`, at most ${SWARM_WAIT_LIMIT}: the tool reads again until \`state\` changes or the wait runs out. Many clients give up on a call after about a minute. ` +
       `Each accepted result follows the summary as a text of its own, the final result cut at ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units and every other at ${MEMBER_RESULT_LIMIT.toLocaleString("en-US")}, each ending with a link to the full text when it is cut. ` +
       `Each member is also an order of its own, which ${GET_TASK_NAME} reads, refund transaction included.`,
     inputSchema: {
       type: "object",
       properties: {
         order: { type: "string", pattern: "^0x[0-9a-fA-F]{64}$", description: `Order id returned by ${HIRE_SWARM_NAME}.` },
-        wait_seconds: { type: "integer", minimum: 0, maximum: SWARM_WAIT_LIMIT, description: "How long to keep reading until the swarm is done, in seconds. Leave it out to read once." },
+        wait_seconds: { type: "integer", minimum: 0, maximum: SWARM_WAIT_LIMIT, description: "How long to keep reading until the swarm's state changes, in seconds. Leave it out to read once." },
       },
       required: ["order"],
       additionalProperties: false,
@@ -630,7 +630,7 @@ export interface Desk {
   getGrade(id: string): Promise<unknown>;
   /** `signal` is the MCP call's: a call cancelled before the payment is signed pays nothing. */
   hireSwarm(request: SwarmRequest, signal?: AbortSignal): Promise<unknown>;
-  /** Waits for the swarm to finish until `signal` aborts or the wait runs out. */
+  /** Waits for the swarm's state to change until `signal` aborts or the wait runs out. */
   getSwarm(order: string, waitSeconds?: number, signal?: AbortSignal): Promise<unknown>;
   examInfo(): Promise<unknown>;
   sit(request: SittingRequest): Promise<unknown>;

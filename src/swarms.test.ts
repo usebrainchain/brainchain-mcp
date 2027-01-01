@@ -442,6 +442,15 @@ describe("reading a swarm", () => {
     expect(read.retryAfterSeconds).toBeGreaterThanOrEqual(30);
   });
 
+  it("stops waiting once the state changes from the first read, such as a payment settling", async () => {
+    const { mock, d, order } = await hired({ view: (_swarm, read) => ({ state: read < 3 ? "paying" : "paid" }) });
+    const started = Date.now();
+    const read = (await d.getSwarm(order, 60)) as Record<string, unknown>;
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(read).toMatchObject({ order, state: "paid", done: false });
+    expect(mock.reads).toHaveLength(4);
+  });
+
   it("reads a split's combine as its final result", async () => {
     const parts = [0, 1, 2].map((i) => ({ ...member(i, "paid-out", { ...accepted, result: record(i) }), role: "part", title: `Part ${i + 1}` }));
     const combine = { ...member(3, "paid-out", { ...accepted, result: record(3) }), role: "combine", title: split.title };
