@@ -302,7 +302,7 @@ export function getSwarmTool(invalid?: string, terms?: Pick<Terms, "finalAfter">
       `Read a swarm from ${HIRE_SWARM_NAME}: each member's state, task, whether it was accepted, refund reason and result, the combine, and once the swarm is done the \`pick\` with its reason and confidence (0 to 1; \`taskId\` is null when no work passed) and the final result. ` +
       "BrainChain answers a swarm only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
       `A swarm takes hours. Each member settles when its dispute window closes${terms ? `, ${terms.finalAfter} after grading` : " after grading"}, so best of finishes about one window after it is hired and a split about two, since its combine starts once every part has settled. ` +
-      `The tool answers at once with where the swarm stands; \`next\` says what that means and \`retryAfterSeconds\` when to read again, until \`done\` is true. To wait for a change that is close, such as a payment settling, pass \`wait_seconds\`, at most ${SWARM_WAIT_LIMIT}: the tool reads again until \`state\` changes or the wait runs out. Many clients give up on a call after about a minute. ` +
+      `The tool answers at once with where the swarm stands; \`next\` says what that means and \`retryAfterSeconds\` when to read again, until \`done\` is true. When the desk is busy or out of reach, the reply is an error that carries \`retryAfterSeconds\` too: read the swarm again then. To wait for a change that is close, such as a payment settling, pass \`wait_seconds\`, at most ${SWARM_WAIT_LIMIT}: the tool reads again until \`state\` changes or the wait runs out. Many clients give up on a call after about a minute. ` +
       `Each accepted result follows the summary as a text of its own, the final result cut at ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units and every other at ${MEMBER_RESULT_LIMIT.toLocaleString("en-US")}, each ending with a link to the full text when it is cut. ` +
       `Each member is also an order of its own, which ${GET_TASK_NAME} reads, refund transaction included.`,
     inputSchema: {
@@ -1076,10 +1076,13 @@ function orderReply(view: unknown): CallToolResult {
   return result;
 }
 
-/** The accepted results go out after the summary, each as a text block of its own, as written. */
+/**
+ * The accepted results go out after the summary, each as a text block of its own, as written. A read the desk could not
+ * answer just now carries `error` and is flagged as one, as a hire it turns away is.
+ */
 function swarmReply(view: unknown): CallToolResult {
   const { resultTexts, ...rest } = view as Record<string, unknown>;
-  const result = reply(rest);
+  const result = reply(rest, typeof rest.error === "string");
   if (Array.isArray(resultTexts)) for (const text of resultTexts) if (typeof text === "string") result.content.push({ type: "text", text });
   return result;
 }

@@ -757,6 +757,28 @@ describe("reading a swarm", () => {
     expect(await busy.getSwarm(order)).toMatchObject({ order, done: false, retryAfterSeconds: 12 });
   });
 
+  it("flags a read the desk could not answer as an error, as a hire it turns away is", async () => {
+    const order = `0x${"ab".repeat(32)}`;
+    const failing = desk((async () => json(525, {})) as typeof fetch);
+    const read = await callTool(failing, GET_SWARM_NAME, { order });
+    expect(read.isError).toBe(true);
+    expect(JSON.parse(text(read)[0]!)).toEqual({ order, error: "The desk answered 525.", done: false, next: "The desk is busy or briefly unavailable. Read the swarm again after retryAfterSeconds.", retryAfterSeconds: 30 });
+    const hire = await callTool(failing, HIRE_SWARM_NAME, bestOf);
+    expect(hire.isError).toBe(true);
+    expect(JSON.parse(text(hire)[0]!)).toMatchObject({ retryAfterSeconds: 60 });
+
+    const unreachable = desk((async () => Promise.reject(new TypeError("fetch failed"))) as typeof fetch);
+    const lost = await callTool(unreachable, GET_SWARM_NAME, { order });
+    expect(lost.isError).toBe(true);
+    expect(JSON.parse(text(lost)[0]!)).toMatchObject({ order, error: "Could not reach the desk (fetch failed).", done: false, retryAfterSeconds: 30 });
+
+    // A swarm the desk answers is no error, whatever its state.
+    const mock = swarmDesk({ view: () => ({ state: "running" }) });
+    const d = desk(mock.fetchImpl);
+    const { order: hired } = (await d.hireSwarm(checkSwarm(bestOf))) as { order: string };
+    expect((await callTool(d, GET_SWARM_NAME, { order: hired })).isError).toBe(false);
+  });
+
   it("tells a desk with no swarm routes from one that has no such swarm", async () => {
     // A desk with swarms off serves no swarm path, and answers every one as it answers any path it does not serve.
     const routeless = (async () => json(404, { error: "Not found." })) as typeof fetch;
