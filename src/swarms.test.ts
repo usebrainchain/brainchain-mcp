@@ -349,9 +349,10 @@ describe("hiring a swarm", () => {
     expect(own.error).toMatch(/leaving out any the paying wallet runs\. It can take 2 answers at most now\. Nothing was charged\. Hire it again with size 2 or less, or later\.$/);
   });
 
-  it("says a desk without swarms takes none, before signing", async () => {
+  it("says a desk without swarms takes none, before signing, and what to post instead", async () => {
     const d = desk((async () => json(404, { error: "Not found." })) as typeof fetch);
-    await expect(d.hireSwarm(checkSwarm(bestOf))).rejects.toThrow(/does not take swarms, so nothing was signed\. Nothing was charged\./);
+    await expect(d.hireSwarm(checkSwarm(bestOf))).rejects.toThrow(/does not take swarms, so nothing was signed\. Nothing was charged\. Post the brief as a single task with brainchain_post_task instead\.$/);
+    await expect(d.hireSwarm(checkSwarm(split))).rejects.toThrow(/does not take swarms, so nothing was signed\. Nothing was charged\. Post each part as a task of its own with brainchain_post_task instead\.$/);
   });
 });
 
