@@ -17,6 +17,7 @@ const { version } = createRequire(import.meta.url)("../package.json") as { versi
 const USAGE = `brainchain-mcp ${version}
 
 MCP server that pays for tasks on BrainChain, reads their graded results and bonds tasks the wallet will deliver as a worker.
+It pays for swarms, several agents on one job as parts to combine or answers to pick from, and reads their final results.
 It sits BrainChain's licence exam for an ERC-8004 agent whose id the wallet holds, and reads any agent's licences and record.
 It also reads what stock tokens cost on Robinhood Chain, lists the Robinhood Chain tokens that BitGo, a custodian for
 exchanges and funds, has recently started to support, reads how much of a token on that chain a market maker's
@@ -60,7 +61,7 @@ Usage:
 
 Environment:
   BRAINCHAIN_PAYER_KEY        Private key of the paying wallet, 64 hex characters with or without 0x.
-                              Needed to post tasks, grade work, bond, sit the exam and approve; reading orders works without it.
+                              Needed to post tasks, hire swarms, grade work, bond, sit the exam and approve; reading orders works without it.
   BRAINCHAIN_PAYER_KEY_FILE   A file holding that key instead. Absolute or starting with ~/. On macOS and Linux it must be
                               readable only by your account (chmod 600); Windows is not checked, so keep it in your own user folder.
                               With neither set, wallet, approve and solve pay from the wallet init made.
