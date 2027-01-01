@@ -1292,6 +1292,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (response.status === 403) throw new Error(`This swarm was paid by another wallet, and only the wallet that paid can read it. This server signs with ${account().address}.`);
     if (response.status === 404) {
       if (paid.has(keyed("task", id))) throw new Error("This id is a task's order, not a swarm. Read it with brainchain_get_task.");
+      // A desk that takes swarms answers an unknown one "No swarm with that id."
+      if (view?.error === NO_ROUTE) throw new Error(`The desk at ${config.desk} does not take swarms, so it has no swarm with this id. Read the swarm on the network that hired it: check BRAINCHAIN_NETWORK and BRAINCHAIN_DESK_URL.`);
       const at = paid.get(keyed("swarm", id))?.at;
       if (at === undefined) throw new Error("The desk has no swarm with this id. Check the id: it must be one that brainchain_hire_swarm returned.");
       if (Date.now() - at >= REPOST_AFTER_MINUTES * 60_000) {
@@ -1608,6 +1610,8 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
 }
 
 const SWARM_POLL_MS = 10_000;
+/** The desk's answer to a path it does not serve, which a swarm read gets from a desk that has no swarm routes. */
+const NO_ROUTE = "Not found.";
 /** How many fetched results are kept, and their length in all: two swarms' worth, and about 8 MB of text. */
 const RECORDS_KEPT = { count: 12, units: 8_000_000 } as const;
 

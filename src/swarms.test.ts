@@ -757,6 +757,23 @@ describe("reading a swarm", () => {
     expect(await busy.getSwarm(order)).toMatchObject({ order, done: false, retryAfterSeconds: 12 });
   });
 
+  it("tells a desk with no swarm routes from one that has no such swarm", async () => {
+    // A desk with swarms off serves no swarm path, and answers every one as it answers any path it does not serve.
+    const routeless = (async () => json(404, { error: "Not found." })) as typeof fetch;
+    const d = desk(routeless);
+    const order = `0x${"cd".repeat(32)}`;
+    const none = `The desk at ${config.desk} does not take swarms, so it has no swarm with this id. Read the swarm on the network that hired it: check BRAINCHAIN_NETWORK and BRAINCHAIN_DESK_URL.`;
+    await expect(d.getSwarm(order)).rejects.toThrow(none);
+    const result = await callTool(d, GET_SWARM_NAME, { order });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(text(result)[0]!)).toEqual({ error: none });
+    // The hire reads the same answer the same way.
+    await expect(d.hireSwarm(checkSwarm(bestOf))).rejects.toThrow(/does not take swarms, so nothing was signed\./);
+
+    // A desk that takes swarms names an unknown one in words of its own.
+    await expect(desk(swarmDesk().fetchImpl).getSwarm(order)).rejects.toThrow("The desk has no swarm with this id. Check the id: it must be one that brainchain_hire_swarm returned.");
+  });
+
   it("gives a pick with no task when nothing passed, and the reason a swarm failed", async () => {
     const none = await hired({
       view: () => ({ state: "done", members: [0, 1, 2].map((i) => member(i, "refunded")), decision: { id: "0x98", record: "https://example.org/d" }, confidence: 0.9, reason: "No answer reached the pass level" }),
