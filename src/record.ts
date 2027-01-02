@@ -18,6 +18,8 @@ export interface Paid {
   network: string;
   /** The payment's own nonce as 32 bytes of hex, which the transaction that takes the payment has to carry. */
   nonce: string;
+  /** When the owner, asked about this payment, said yes. */
+  yesAt?: number;
 }
 
 export interface Saved {
@@ -57,7 +59,7 @@ function parse(line: string): Paid | undefined {
     const paid = JSON.parse(line) as Paid;
     const words = [paid.id, paid.title, paid.network].every((word) => typeof word === "string");
     const parts = paid.parts === undefined || (Array.isArray(paid.parts) && paid.parts.every((name) => typeof name === "string"));
-    return words && parts && ["task", "grade", "exam"].includes(paid.kind) && Number.isFinite(paid.at) && /^\d+$/.test(paid.amount) && /^0x[0-9a-f]{64}$/.test(paid.nonce) ? paid : undefined;
+    return words && parts && (paid.yesAt === undefined || Number.isFinite(paid.yesAt)) && ["task", "grade", "exam"].includes(paid.kind) && Number.isFinite(paid.at) && /^\d+$/.test(paid.amount) && /^0x[0-9a-f]{64}$/.test(paid.nonce) ? paid : undefined;
   } catch {
     return undefined;
   }

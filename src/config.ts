@@ -140,6 +140,8 @@ export interface Config {
   shared?: { url: string; token: string };
   /** The signed list of what this server may buy, and the address whose signature it takes, when the operator set them. */
   purchases?: { file: string; owner: `0x${string}` };
+  /** A payment above this many units is put to the owner before it is signed, when the operator set it; 0 asks about every one. */
+  askAbove?: bigint;
   /** Where the daily limit's spending record is kept. */
   stateDir: string;
   terms: Terms;
@@ -238,6 +240,14 @@ function envPurchases(env: Record<string, string | undefined>): Config["purchase
   return { file: envPath(env, "BRAINCHAIN_PURCHASES_FILE", file), owner: envAddress(env, "BRAINCHAIN_PURCHASES_OWNER", owner) };
 }
 
+/** Zero is allowed, unlike for a limit: it asks about every payment. */
+function envAskAbove(env: Record<string, string | undefined>): bigint | undefined {
+  const raw = envString(env, "BRAINCHAIN_ASK_ABOVE_UNITS");
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw)) throw new Error("BRAINCHAIN_ASK_ABOVE_UNITS must be a whole number of base units; 0 asks about every payment.");
+  return BigInt(raw);
+}
+
 /** Settings only a payment reads: one the server cannot use stops the tools that pay, and the rest go on without it. */
 export const PAYMENT_SETTINGS = [
   "BRAINCHAIN_MAX_PRICE_UNITS",
@@ -247,6 +257,7 @@ export const PAYMENT_SETTINGS = [
   "BRAINCHAIN_SHARED_BUDGET_TOKEN",
   "BRAINCHAIN_PURCHASES_FILE",
   "BRAINCHAIN_PURCHASES_OWNER",
+  "BRAINCHAIN_ASK_ABOVE_UNITS",
   "BRAINCHAIN_MAX_BOND_UNITS",
   "BRAINCHAIN_STATE_DIR",
   "BRAINCHAIN_PAY_TO",
@@ -292,6 +303,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
 
   const shared = envShared(env);
   const purchases = envPurchases(env);
+  const askAbove = envAskAbove(env);
   return {
     name,
     payOn,
@@ -310,6 +322,7 @@ export function resolveConfig(given: Record<string, string | undefined>, { payme
     ...(daily !== undefined ? { daily } : {}),
     ...(shared ? { shared } : {}),
     ...(purchases ? { purchases } : {}),
+    ...(askAbove !== undefined ? { askAbove } : {}),
     stateDir: envPath(env, "BRAINCHAIN_STATE_DIR", join(homedir(), ".brainchain")),
     maxBond,
     ...(bonds ? { bonds } : {}),

@@ -1174,7 +1174,7 @@ describe("the exam tools", () => {
   const noted =
     (name: string, reply: unknown = { ok: name }) =>
     async (...args: unknown[]) => {
-      calls.push([name, ...args]);
+      calls.push([name, ...args.filter((arg) => arg !== undefined)]);
       return reply;
     };
   const fake = {

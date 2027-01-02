@@ -25,6 +25,7 @@ import {
 import { formatUnits, type BondsConfig, type Config } from "./config.js";
 import { remember, SETTLED_BLOCKS, STRETCH_BLOCKS } from "./history.js";
 import type { Limits, Refusal } from "./limits.js";
+import { ownerAnswers, type Answers } from "./answers.js";
 import { brief, erc20, firstLine, sentence } from "./payments.js";
 import { BPS, bondTerms, CHECK_CONFIRM_SEC, CHECK_HOLD_SEC, DeedStatus, FEE_BPS, MIN_BOND, MISSED_TO, proofIndexAbi, shippedAbi, taskBoardAbi, taskOfCheck, TaskStatus, type BondTerms } from "./shipped.js";
 
@@ -208,6 +209,8 @@ export interface BondsOptions {
   /** Called when a bond is about to be sent, so the server can start without a key. */
   signer: () => PrivateKeyAccount;
   limits: Limits;
+  /** The owner's word on a bond above the amount they set, as for a payment. */
+  answers?: Answers | undefined;
   fetch?: typeof fetch;
   connect?: (bonds: BondsConfig, account: PrivateKeyAccount, desk: string, fetchImpl: typeof fetch) => BondChain;
 }
@@ -239,6 +242,7 @@ export async function deedPage(deed: bigint, fetchImpl: typeof fetch = fetch): P
 
 export function createBonds(options: BondsOptions): Bonds {
   const { config, limits } = options;
+  const answers = options.answers ?? ownerAnswers(config, () => options.signer().address);
   let chain: BondChain | undefined;
   const connected = () => {
     const closed = bondsClosed(config);
@@ -307,6 +311,17 @@ export function createBonds(options: BondsOptions): Bonds {
     const payer = await c.payerOf(task);
     if (payer?.toLowerCase() === c.account.toLowerCase()) throw new Error(`Task ${task} was paid for by this wallet. A bond guarantees delivery to someone else; it earns no standing on a task the same wallet paid for. Nothing was bonded.`);
     const refundTo = payer ?? t.poster;
+
+    const same = ["bond", config.bonds!.brainchain.board, task.toString()];
+    const refusal = await answers?.refusal(same);
+    if (refusal) throw new Error(refusal);
+    if (answers && amount > config.askAbove!) {
+      const over = await limits.refuses(amount);
+      if (over) throw new Error(await overLimit(over, amount));
+      const said = await answers.ask({ same, buys: "bond", title: `task ${task}`, each: amount, count: 1, token: "USDG", chain: config.bonds!.chain, to: config.bonds!.registry }, signal);
+      if ("refused" in said) throw new Error(said.refused);
+      stop("before anything was sent");
+    }
 
     const hold = await limits.take(amount);
     if (typeof hold === "string") throw new Error(await overLimit(hold, amount));

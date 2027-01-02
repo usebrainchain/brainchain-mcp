@@ -6,6 +6,7 @@ import { CallToolRequestSchema, ErrorCode, ListResourcesRequestSchema, ListTools
 import { BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError, createPublicClient, defineChain, formatEther, http, isAddressEqual, maxUint256, parseAbi, parseEventLogs, WaitForTransactionReceiptTimeoutError, type PrivateKeyAccount } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
+import { CannotAsk, ownerAnswers, type Ask } from "./answers.js";
 import { createLeanProofs, type LeanProofs } from "./attempts.js";
 import { bondsClosed, createBonds, type Bonds } from "./bonds.js";
 import { BUILDER_NAME, BUILDER_TOOL, readTokenBuilder } from "./builder.js";
@@ -256,7 +257,8 @@ function limitsLine(config: Config): string {
     `${config.daily === undefined ? "no daily limit" : `${formatUnits(config.daily)} per UTC day, USDG and USDC together`} (BRAINCHAIN_DAILY_UNITS)`,
     ...(config.bonds ? [`${formatUnits(config.maxBond)} USDG per bond (BRAINCHAIN_MAX_BOND_UNITS)`] : []),
   ];
-  return `Limits: ${limits.join(", ")}.`;
+  const asks = config.askAbove === undefined ? "" : ` It asks its owner before ${config.askAbove === 0n ? "every payment" : `a payment over ${formatUnits(config.askAbove)}`} (BRAINCHAIN_ASK_ABOVE_UNITS).`;
+  return `Limits: ${limits.join(", ")}.${asks}`;
 }
 
 /** What `wallet` says: the wallet that pays, the limits it pays within, what it holds, and what it still needs before a post can be paid. */
@@ -370,7 +372,7 @@ function unreadable(problem: string): Wiring {
 }
 
 /** A missing key or a bad setting is reported when a tool needs it, so the server always starts and lists its tools. */
-export function deskFor(env: Record<string, string | undefined>, version: string, fetchImpl?: typeof fetch, login?: () => Login | undefined, saved: () => boolean = walletSaved, readTxt?: ReadTxt): Wiring {
+export function deskFor(env: Record<string, string | undefined>, version: string, fetchImpl?: typeof fetch, login?: () => Login | undefined, saved: () => boolean = walletSaved, readTxt?: ReadTxt, ask?: Ask): Wiring {
   const fix = (error: unknown) => `${messageOf(error)} Fix it in this server's environment and restart the server.`;
   let config: Config;
   let paymentProblem: string | undefined;
@@ -404,6 +406,9 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     }
   };
   const limits = createLimits(config, payer);
+  const stateDir = env.BRAINCHAIN_STATE_DIR?.trim();
+  const lift = (id: string) => cliCommand(`answers lift ${id}`, config, version, env, process.platform, stateDir ? { BRAINCHAIN_STATE_DIR: stateDir } : {});
+  const answers = ownerAnswers(config, () => payer().address, { ask, lift });
   const payee = payeeCheck(config, fetchImpl, readTxt);
   const desk = createDesk({
     config,
@@ -411,6 +416,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     approveCommand: approveCommand(config, version, env),
     fetch: fetchImpl,
     limits,
+    answers,
     funds: async () => walletFunds(config, payer().address),
     refunded: (tx) => receivedIn(config, payer().address, tx),
     charged: (tx) => chargedIn(config, payer().address, tx),
@@ -464,7 +470,7 @@ export function deskFor(env: Record<string, string | undefined>, version: string
     compare: (tasks) => compareTasks(config, tasks, fetchImpl),
     similar: similarTasks(config, fetchImpl),
     payee,
-    bonds: createBonds({ config, signer: payer, limits }),
+    bonds: createBonds({ config, signer: payer, limits, answers }),
     bondTools: bondTools(config, account?.address, { closed: bondsClosed(config), invalid: { bond: problem || undefined, status: keyProblem } }),
     proofs: createLeanProofs({ config, signer: payer, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
     proofTool: submitLeanProofTool(account?.address, keyProblem),
@@ -480,6 +486,8 @@ export interface ServerOptions {
   walletSaved?: () => boolean;
   /** Reads a name's TXT records; the system's DNS by default. */
   readTxt?: ReadTxt;
+  /** Puts a question to the person behind the client; `createServer` asks through MCP elicitation. */
+  ask?: Ask;
   /** Where a configuration error is reported once at startup; stderr by default, since stdout carries the protocol. */
   log?: (message: string) => void;
 }
@@ -538,7 +546,7 @@ export interface Wired {
  * watcher that serves the hosted endpoint has set its own.
  */
 export function wire(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}, hosted = false): Wired {
-  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, setNoticesTool: setNoticesToolDef, checkNotice: noticeCheck, examTools: examToolList, compare, similar, payee, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved, options.readTxt);
+  const { desk, free, terms, bonds, bondTools: bondToolList, proofs, proofTool, gradeTool: gradeToolDef, getTaskTool: getTaskToolDef, setNoticesTool: setNoticesToolDef, checkNotice: noticeCheck, examTools: examToolList, compare, similar, payee, refused } = deskFor(env, version, options.fetch, options.login, options.walletSaved, options.readTxt, options.ask);
   const problem = typeof terms === "string" ? terms : terms.problem;
   const log = options.log ?? console.error;
   if (problem) log(`brainchain-mcp has an invalid setting: ${problem}`);
@@ -625,9 +633,25 @@ export function wire(env: Record<string, string | undefined>, version: string, o
   return { tools, call, watcher: watchProblem ? undefined : watcher };
 }
 
+/** Long enough for a person to come to the screen. A client that gives up on the call sooner withdraws the question with it. */
+const ANSWER_MS = 10 * 60_000;
+
+/** Asks the client's user with an elicitation that has no fields, so the answer is accept, decline or neither. */
+async function askClient(server: Server, message: string, signal?: AbortSignal): Promise<"yes" | "no" | "none"> {
+  if (!server.getClientCapabilities()?.elicitation?.form) throw new CannotAsk("this MCP client cannot put a question to your owner");
+  try {
+    const { action } = await server.elicitInput({ message, requestedSchema: { type: "object", properties: {} } }, { timeout: ANSWER_MS, ...(signal ? { signal } : {}) });
+    return action === "accept" ? "yes" : action === "decline" ? "no" : "none";
+  } catch (error) {
+    const unanswered = signal?.aborted || (error instanceof McpError && [ErrorCode.RequestTimeout, ErrorCode.ConnectionClosed].includes(error.code));
+    if (unanswered) return "none";
+    throw new CannotAsk(`this MCP client did not put the question to your owner (${firstLine(error)})`);
+  }
+}
+
 export function createServer(env: Record<string, string | undefined>, version: string, options: ServerOptions = {}): Server {
-  const { tools, call, watcher } = wire(env, version, options);
-  const server = new Server({ name: "brainchain", title: "BrainChain", version }, { capabilities: { tools: {}, resources: { subscribe: true } }, instructions: INSTRUCTIONS });
+  const { tools, call, watcher } = wire(env, version, { ask: (message, signal) => askClient(server, message, signal), ...options });
+  const server: Server = new Server({ name: "brainchain", title: "BrainChain", version }, { capabilities: { tools: {}, resources: { subscribe: true } }, instructions: INSTRUCTIONS });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, (request, extra) => call(request.params.name, request.params.arguments, extra.signal));
   subscribeChanges(server, watcher, options.fetch);

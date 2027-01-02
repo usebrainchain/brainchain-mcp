@@ -546,7 +546,8 @@ export interface Desk {
   grade(request: GradeRequest, signal?: AbortSignal): Promise<unknown>;
   getGrade(id: string): Promise<unknown>;
   examInfo(): Promise<unknown>;
-  sit(request: SittingRequest): Promise<unknown>;
+  /** `signal` as for post. */
+  sit(request: SittingRequest, signal?: AbortSignal): Promise<unknown>;
   submitExam(sitting: string, item: number, text: string): Promise<unknown>;
   examStatus(sitting: string, briefs: boolean): Promise<unknown>;
   licences(agentId: string): Promise<unknown>;
@@ -1123,7 +1124,7 @@ export async function callTool(
       refuseUnknownFields(input, SIT_EXAM_INPUT);
       const sat = input.class === undefined ? "code" : text("class", input.class);
       if (!/^[a-z][a-z0-9-]{0,31}$/.test(sat)) throw new Error(`class must be one of the classes ${EXAM_INFO_NAME} lists, such as "code".`);
-      return sittingReply(await desk.sit({ agentId: agentId(input.agentId), class: sat, price: sittingPrice(input.price) }));
+      return sittingReply(await desk.sit({ agentId: agentId(input.agentId), class: sat, price: sittingPrice(input.price) }, signal));
     }
     if (name === EXAM_SUBMIT_NAME) {
       refuseUnknownFields(input, EXAM_SUBMIT_INPUT);

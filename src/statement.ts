@@ -31,7 +31,7 @@ export interface Facts {
   chain: string;
   token: string;
   /** The payment as this machine recorded it. */
-  saved?: Pick<Paid, "title" | "amount">;
+  saved?: Pick<Paid, "title" | "amount" | "yesAt">;
   /** What the payment's transaction moved from the wallet to BrainChain. */
   paid?: Moved;
   /** What the refund's transaction moved to the wallet. */
@@ -95,6 +95,7 @@ export function statement(view: Record<string, unknown>, facts: Facts, { name, t
       ? ["Paid: nothing"]
       : [`Paid: ${charged === undefined ? "the amount is not known here" : money(charged)} on ${chain}, from ${wallet}`, ...reference("Payment", view.paymentTx, paid, "from this wallet to BrainChain")]),
     ...(view.state === "refunded" ? reference("Refund", view.refundTx, refunded, "to this wallet") : []),
+    ...(saved?.yesAt === undefined ? [] : [`Asked first: you said yes to this payment at ${new Date(saved.yesAt).toISOString().replace(/\.\d+Z$/, "Z")}`]),
     `Order: ${order}`,
   ];
   if (taskId) lines.push(`BrainChain task: ${taskId}${board ? ` on board ${board}` : ""}`);

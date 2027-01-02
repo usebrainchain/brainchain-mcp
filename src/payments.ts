@@ -4,6 +4,7 @@ import type { ClientEvmSigner } from "@x402/evm";
 import { wrapFetchWithPayment, x402Client, type PaymentRequirements } from "@x402/fetch";
 import { keccak256, parseAbi, RpcRequestError, toBytes } from "viem";
 
+import { ownerAnswers, type Answers } from "./answers.js";
 import { BUDGET_NAME, leftIn, totals, type Entry, type Outcome } from "./budgets.js";
 import { formatMoney, formatUnits, MAX_TIMEOUT_SECONDS, PRICE, REPOST_AFTER_MINUTES, type Config } from "./config.js";
 import { briefsMessage, RECORD_PAGE, resultMessage, sittingGuidance, sittingMessage } from "./exams.js";
@@ -116,6 +117,8 @@ export interface DeskOptions {
   askAgainMs?: number;
   /** The budget and daily limit, shared with whatever else spends from the wallet; made here when absent. */
   limits?: Limits;
+  /** What the owner said about earlier payments, and how they are asked, when the operator set BRAINCHAIN_ASK_ABOVE_UNITS; made here, with nobody to ask, when absent. */
+  answers?: Answers | undefined;
 }
 
 const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -224,6 +227,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     throw new Error("no reader");
   };
   const gate = config.purchases && purchaseGate(config, () => account().address, options.used ?? unread);
+  const answers = options.answers ?? ownerAnswers(config, () => account().address);
   const endpoint = `${config.desk}/x402/tasks`;
   const gradesEndpoint = `${config.desk}/x402/grades`;
   const route = { task: endpoint, grade: gradesEndpoint, exam: `${config.desk}/x402/exams` };
@@ -396,7 +400,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (answers > 1) return postSet(key, task, answers, signal, budget);
     const send = async () => {
       if (budget !== undefined) await fits(budget, await expectedPrice(AbortSignal.timeout(5_000)), "The task costs");
-      return pay("task", task, signal, budget);
+      return pay("task", task, signal, budget, await consent(task, 1, signal));
     };
     return once(key, now, send, "task");
   }
@@ -409,9 +413,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const keys = Array.from({ length: answers }, (_, i) => (i === 0 ? brief : `${brief}#${i + 1}`));
     const unpaid = keys.filter((key) => !recent.has(key)).length;
     if (unpaid > 0) await affords(task, unpaid, budget);
+    const agreed = unpaid > 0 ? await consent(task, unpaid, signal) : undefined;
     // Sent together: one after another, three slow posts would outlast a client that gives up after 60 seconds.
     const now = Date.now();
-    const settled = await Promise.allSettled(keys.map((key) => once(key, now, () => pay("task", task, signal, budget), "task")));
+    const settled = await Promise.allSettled(keys.map((key) => once(key, now, () => pay("task", task, signal, budget, agreed), "task")));
     const refused = settled.filter((one) => one.status === "rejected");
     if (refused.length === answers) throw refused[0]!.reason;
     const replies = settled.map((one) => (one.status === "fulfilled" ? (one.value as Record<string, unknown>) : { error: firstLine(one.reason) }));
@@ -431,11 +436,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const total = each * BigInt(count);
     const costs = count === 1 ? "The answer still to post costs" : `The ${count} answers to post cost`;
     const cost = `${costs} ${formatUnits(total)} ${config.token}`;
-    let over = await limits.refuses(total);
-    if (over === "shared budget") {
-      await settleShared(5_000);
-      over = await limits.refuses(total);
-    }
+    const over = await refuses(total);
     if (over) throw new PaymentRefused(`${cost}, more than this server may still spend, so none was posted. ${await limitReached(config, limits, over)}`);
     if (funds && funds.balance < total) {
       throw new PaymentRefused(`${cost}, and the paying wallet holds ${formatUnits(funds.balance)} on ${config.chain}, so none was posted. Nothing was charged. Send at least ${formatUnits(total - funds.balance)} ${config.token} to ${account().address} on ${config.chain}, or ask for fewer answers.`);
@@ -448,6 +449,36 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (open !== undefined && open < count) {
       throw new PaymentRefused(`${count === 1 ? "The answer still to post needs a purchase" : `The ${count} answers to post each need a purchase`} your owner approved under this title, and ${open === 0 ? "none is" : open === 1 ? "one is" : `${open} are`} open, so none was posted. Nothing was charged.`);
     }
+  }
+
+  /** What would refuse `total` now, once what the shared budget still holds for settled payments is given back. */
+  async function refuses(total: bigint): Promise<Refusal | undefined> {
+    const over = await limits.refuses(total);
+    if (over !== "shared budget") return over;
+    await settleShared(5_000);
+    return limits.refuses(total);
+  }
+
+  /**
+   * The owner's word before `count` payments for one request, when the operator asked for it: a yes, or a total small
+   * enough to need none. It is taken before the payment is prepared, since a person can take longer than its deadline.
+   * `price` is what each costs when that is already known.
+   */
+  async function consent(body: TaskRequest | LeanProofRequest | GradeRequest | SittingRequest, count: number, signal?: AbortSignal, price?: bigint): Promise<Agreed | undefined> {
+    if (!answers) return undefined;
+    const { kind, same, title, brief } = askedFor(body);
+    const refusal = await answers.refusal(same);
+    if (refusal) throw new PaymentRefused(refusal);
+    const unasked = { most: config.askAbove! / BigInt(count) };
+    const each = price ?? (await quotedPrice(kind));
+    // A price that cannot be read, or that the server would not pay, is for the payment itself to refuse and explain.
+    if (each === undefined || each <= unasked.most || (price === undefined && each > config.maxPrice)) return unasked;
+    const over = await refuses(each * BigInt(count));
+    if (over) throw new PaymentRefused(await limitReached(config, limits, over));
+    if ((await gate?.open(kind, title, each)) === 0) return unasked;
+    const said = await answers.ask({ same, buys: kind, title, ...(brief ? { brief } : {}), each, count, token: config.token, chain: config.chain, to: config.payTo }, signal);
+    if ("refused" in said) throw new PaymentRefused(said.refused);
+    return { most: each, yesAt: said.at };
   }
 
   /** What a task is about to cost. A price over the cap, or one that cannot be read, is for the payment itself to refuse and explain. */
@@ -660,7 +691,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const now = Date.now();
     for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
     const key = canonicalStringify({ kind: "grade", network: config.network, ...request });
-    return once(key, now, () => pay("grade", request, signal), "grade");
+    return once(key, now, async () => pay("grade", request, signal, undefined, await consent(request, 1, signal)), "grade");
   }
 
   function once(key: string, now: number, send: () => Promise<unknown>, kind: Kind): Promise<unknown> {
@@ -724,6 +755,14 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
         return { abort: true, reason: UNAPPROVED };
       }
       if (approved) payment.purchase = approved;
+      // Nothing above what was agreed is signed, whatever way this payment came.
+      const most = payment.agreed?.most ?? config.askAbove;
+      if (most !== undefined && BigInt(selectedRequirements.amount) > most) {
+        const price = `The desk asks ${formatUnits(BigInt(selectedRequirements.amount))} ${config.token}`;
+        const why = payment.agreed?.yesAt === undefined ? "which needs your owner's yes first, and your owner was not asked" : `more than the ${formatUnits(most)} your owner said yes to`;
+        payment.unapproved = `${price}, ${why}, so nothing was signed. Nothing was charged. Send the same request again to have your owner asked at this price.`;
+        return { abort: true, reason: UNAPPROVED };
+      }
       const take = () => limits.take(BigInt(selectedRequirements.amount), budget);
       let taken = await take();
       if (taken === "shared budget") {
@@ -743,7 +782,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       if (payment.hold) await limits.signed(payment.hold, orderIdOf(paymentPayload), payment.buys.kind);
       await signed?.(orderIdOf(paymentPayload), payment.hold?.amount ?? 0n);
       // A payment that could not be written down still goes ahead, and `spending` lists it as not on record.
-      const paid = { ...payment.buys, id: orderIdOf(paymentPayload), amount: String(payment.hold?.amount ?? 0n), at: Date.now(), network: config.network, nonce: nonceOf(paymentPayload) };
+      const paid = { ...payment.buys, id: orderIdOf(paymentPayload), amount: String(payment.hold?.amount ?? 0n), at: Date.now(), network: config.network, nonce: nonceOf(paymentPayload), ...(payment.agreed?.yesAt === undefined ? {} : { yesAt: payment.agreed.yesAt }) };
       await recordPayment(paid).catch(() => undefined);
       payment.signed = paymentPayload;
     });
@@ -777,17 +816,18 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * `cancel` is the caller's: once it aborts, nothing more is signed. A payment already signed is followed to its
    * end, since stopping it then could leave it charged with no order to show for it.
    */
-  async function pay(kind: Posted, body: TaskRequest | LeanProofRequest | GradeRequest, cancel?: AbortSignal, budget?: string): Promise<unknown> {
+  async function pay(kind: Posted, body: TaskRequest | LeanProofRequest | GradeRequest, cancel?: AbortSignal, budget?: string, agreed?: Agreed): Promise<unknown> {
     const url = route[kind];
     const withdrawn = `The call was cancelled before any payment was signed, so nothing was ${kind === "task" ? "posted" : "graded"}. Nothing was charged.`;
     if (cancel?.aborted) throw new Error(withdrawn);
     const title = titleOf(body);
     const parts = kind === "task" && "brief" in body ? partsIn(body.brief) : undefined;
-    const payment: Payment = { buys: { kind, title, ...(parts ? { parts } : {}) } };
+    const payment: Payment = { buys: { kind, title, ...(parts ? { parts } : {}) }, ...(agreed ? { agreed } : {}) };
     const price = () => `${formatUnits(payment.hold?.amount ?? 0n)} ${config.token}`;
     const receipt = (id: string) => {
       if (payment.hold) held.set(keyed(kind, id), payment.hold);
-      return kind === "task" ? { order: id, price: price(), statusUrl: `${endpoint}/${id}`, ...(budget === undefined ? {} : { budget }) } : { grade: id, price: price(), statusUrl: `${gradesEndpoint}/${id}` };
+      const yes = agreed?.yesAt === undefined ? {} : { ownerSaidYes: new Date(agreed.yesAt).toISOString() };
+      return kind === "task" ? { order: id, price: price(), statusUrl: `${endpoint}/${id}`, ...(budget === undefined ? {} : { budget }), ...yes } : { grade: id, price: price(), statusUrl: `${gradesEndpoint}/${id}`, ...yes };
     };
 
     const approved = () => (payment.purchase ? { approved: { list: payment.purchase.list, purchase: payment.purchase.item } } : {});
@@ -1027,7 +1067,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * itself. A limit the operator set still holds, as do the budget and the daily limit: a price above any of them is
    * refused before anything is signed.
    */
-  async function openSitting(key: string, request: SittingRequest): Promise<unknown> {
+  async function openSitting(key: string, request: SittingRequest, signal?: AbortSignal): Promise<unknown> {
     const wallet = account();
     const { price, refused } = await quote("exam");
     if (price === undefined) {
@@ -1048,11 +1088,14 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (price > config.budget) throw new Error(over(`this server's budget of ${formatMoney(config.budget)} ${config.token} per run`, "BRAINCHAIN_BUDGET_UNITS"));
     if (config.daily !== undefined && price > config.daily) throw new Error(over(`this wallet's daily limit of ${formatMoney(config.daily)} ${config.token}`, "BRAINCHAIN_DAILY_UNITS"));
 
+    const agreed = await consent(request, 1, signal, price);
+    if (signal?.aborted) throw new Error("The call was cancelled before any payment was signed, so no sitting was opened. Nothing was charged.");
+
     const agent = { chainId: config.identityChainId, id: request.agentId };
     const at = Math.floor(Date.now() / 1000);
     const signature = await wallet.signMessage({ message: sittingMessage(config.brainchainId, agent, request.class, at) });
     const body = JSON.stringify({ agent, class: request.class, wallet: wallet.address, at, signature });
-    const payment: Payment = { buys: { kind: "exam", title: `agent ${request.agentId}, class ${request.class}` } };
+    const payment: Payment = { buys: { kind: "exam", title: titleOf(request) }, ...(agreed ? { agreed } : {}) };
     const limit = timeLimit();
     try {
       const answer = await payingFetch(payment, price, limit.signal, true)(route.exam, { method: "POST", headers: { "content-type": "application/json" }, body }).catch(failure);
@@ -1086,12 +1129,12 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
    * returns the first sitting, as an identical post does. The price is no part of what makes a call identical: one
    * agent sits one class at a time.
    */
-  function sit(request: SittingRequest): Promise<unknown> {
+  function sit(request: SittingRequest, signal?: AbortSignal): Promise<unknown> {
     const now = Date.now();
     for (const [key, entry] of recent) if (now - entry.at >= REPOST_AFTER_MINUTES * 60_000) recent.delete(key);
     const key = canonicalStringify({ kind: "exam", network: config.network, agentId: request.agentId, class: request.class });
     const waiting = unopened.get(key);
-    if (!waiting) return once(key, now, () => openSitting(key, request), "exam");
+    if (!waiting) return once(key, now, () => openSitting(key, request, signal), "exam");
     const limit = timeLimit();
     return (
       ask(waiting, limit.signal)
@@ -1508,7 +1551,23 @@ function byAuthorization<T extends { extra?: Record<string, unknown> }>(offers: 
   return offers.find((offer) => offer.extra?.assetTransferMethod !== "permit2") ?? offers[0];
 }
 
-const titleOf = (body: TaskRequest | LeanProofRequest | GradeRequest) => ("job" in body ? `Lean proof of ${body.decl}` : (body.title ?? ""));
+const titleOf = (body: TaskRequest | LeanProofRequest | GradeRequest | SittingRequest) =>
+  "job" in body ? `Lean proof of ${body.decl}` : "agentId" in body ? `agent ${body.agentId}, class ${body.class}` : (body.title ?? "");
+
+/** The most each payment may come to without a new answer, and when the owner said yes to it, if they were asked. */
+interface Agreed {
+  most: bigint;
+  yesAt?: number;
+}
+
+/** A request as the owner is asked about it. `same` leaves out what an agent could vary to ask for the same work again. */
+function askedFor(body: TaskRequest | LeanProofRequest | GradeRequest | SittingRequest): { kind: Kind; same: string[]; title: string; brief?: string } {
+  const title = titleOf(body);
+  if ("job" in body) return { kind: "task", same: ["task", body.job, body.decl], title };
+  if ("agentId" in body) return { kind: "exam", same: ["exam", body.agentId, body.class], title };
+  if ("result" in body) return { kind: "grade", same: ["grade", body.brief, body.result], title, brief: body.brief };
+  return { kind: "task", same: ["task", body.brief], title, brief: body.brief };
+}
 
 /** The headers an x402 payment travels in: version 2's, and version 1's. */
 const PAYMENT_HEADERS = ["payment-signature", "x-payment"];
@@ -1523,7 +1582,9 @@ interface Payment {
   purchase?: Purchase;
   /** Why the wallet it would go to is not BrainChain's. */
   stranger?: string;
-  /** Why the owner's list does not cover it. */
+  /** What the owner agreed to for it, when the server asks them first. */
+  agreed?: Agreed;
+  /** Why the owner's list, or the owner when asked, does not cover it. */
   unapproved?: string;
   /** Why every term the desk offered was turned down, when all were. */
   refused?: string;

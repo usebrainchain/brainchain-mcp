@@ -65,6 +65,9 @@ Usage:
                                  them before they pay. See brainchain-mcp budget --help.
   brainchain-mcp purchases       Sign a list of what an agent may buy, and check which of its payments the list covers.
                                  See brainchain-mcp purchases --help.
+  brainchain-mcp answers [lift <id>]
+                                 List what you answered when the agent's server asked before paying, or let it ask again for
+                                 a request you said no to. See brainchain-mcp answers --help.
   brainchain-mcp payee [<payment request>]
                                  Check that a payment request names BrainChain's wallets, against the DNS records of its
                                  domain and the list its service signs. Needs no key. See brainchain-mcp payee --help.
@@ -101,6 +104,8 @@ Environment:
   BRAINCHAIN_PURCHASES_FILE, BRAINCHAIN_PURCHASES_OWNER
                               Pay only for what an owner approved: the list \`brainchain-mcp purchases sign\` wrote, and the
                               address it was signed with. Every other payment and every bond is refused.
+  BRAINCHAIN_ASK_ABOVE_UNITS  Ask the owner, through the MCP client, before one request costs more than this, in base units; 0
+                              asks about every payment (default: never ask). Without a yes, nothing is signed.
   BRAINCHAIN_MAX_BOND_UNITS   Maximum locked in one delivery bond on Shipped (default 10000000 = 10 USDG); bonds also draw on
                               the budget and the daily limit.
   BRAINCHAIN_STATE_DIR        Where the daily limit's record, the budgets and the records of tasks and payments are kept
@@ -179,6 +184,11 @@ if (purchases && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(purchases.PURCHASES_USAGE);
   process.exit(0);
 }
+const answers = command === "answers" ? await import("./answers.js") : undefined;
+if (answers && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
+  console.log(answers.ANSWERS_USAGE);
+  process.exit(0);
+}
 const payee = command === "payee" ? await import("./payee.js") : undefined;
 if (payee && process.argv.slice(3).some((arg) => HELP.includes(arg))) {
   console.log(payee.PAYEE_USAGE);
@@ -188,10 +198,10 @@ if (command === "--version" || command === "-v" || command === "version") {
   console.log(version);
   process.exit(0);
 }
-if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire", "budget", "purchases", "payee"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
+if (command !== undefined && !["approve", "wallet", "open", "init", "login", "watch", "dataset", "solve", "claim", "spending", "statement", "retire", "budget", "purchases", "payee", "answers"].includes(command)) fail(`Unknown command ${command}.\n\n${USAGE}`);
 const again = command === "login" && process.argv[3] === "--again";
 const extra = process.argv[command === "approve" || command === "statement" || again ? 4 : 3];
-if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && command !== "budget" && command !== "purchases" && command !== "payee" && extra !== undefined) {
+if (command !== undefined && command !== "watch" && command !== "dataset" && command !== "solve" && command !== "claim" && command !== "spending" && command !== "budget" && command !== "purchases" && command !== "payee" && command !== "answers" && extra !== undefined) {
   fail(`Unexpected argument ${extra}: ${command === "approve" ? "approve takes one amount" : command === "statement" ? "statement takes one order id" : command === "login" ? "login takes only --again" : `${command} takes none`}.\n\n${USAGE}`);
 }
 
@@ -234,6 +244,11 @@ if (command === undefined) {
   process.exitCode = await purchases
     .runPurchases(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
     .catch((error: unknown) => fail(error instanceof purchases.PurchasesUsageError ? `${error.message}\n\n${purchases.PURCHASES_USAGE}` : error instanceof Error ? error.message : String(error)));
+} else if (answers) {
+  const { config, account } = settings();
+  process.exitCode = await answers
+    .runAnswers(process.argv.slice(3), { path: answers.answersPath(config, account.address), log: (line) => console.log(line) })
+    .catch((error: unknown) => fail(error instanceof answers.AnswersUsageError ? `${error.message}\n\n${answers.ANSWERS_USAGE}` : error instanceof Error ? error.message : String(error)));
 } else if (payee) {
   process.exitCode = await payee
     .runPayee(process.argv.slice(3), { env: process.env, log: (line) => console.log(line) })
