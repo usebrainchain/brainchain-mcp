@@ -315,7 +315,8 @@ describe("a rewrite of the context file stopped at any point", () => {
       const next = join(where, "context.jsonl.next");
       const watch = () => {
         if (child.exitCode !== null) return resolve(false);
-        if (existsSync(next) && statSync(next).size >= bytes) {
+        // The child may rename the file between two looks at it, so it is looked at once.
+        if ((statSync(next, { throwIfNoEntry: false })?.size ?? -1) >= bytes) {
           child.kill("SIGKILL");
           return child.once("exit", () => resolve(true));
         }

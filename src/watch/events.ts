@@ -157,7 +157,7 @@ interface ContextRow {
   context: Record<string, unknown>;
 }
 
-/** Dead bytes in the context file past which it is rewritten while the watcher runs, when they are also more than the live ones. */
+/** Bytes of context rows a later row replaced past which the context file is rewritten while the watcher runs. */
 export const COMPACT_BYTES = 64 << 20;
 
 const EMPTY: Readonly<Record<string, unknown>> = Object.freeze({});
@@ -179,8 +179,8 @@ function hash(text: string): number {
  * Memory holds a head per event and where its lines are, never its detail or context, so it grows by a few hundred bytes
  * an event. A context's `priorEvents` is the token's events before it, which the heads hold, so a context row keeps only
  * how many there were and the list is put back when the event is read. The context file keeps one row an event: it is
- * rewritten at start when it holds more, or a list the heads can give, and while running once its dead rows pass
- * `COMPACT_BYTES` and its live ones.
+ * rewritten at start when it holds more, or a list the heads can give, and while running once the rows later ones
+ * replaced pass `COMPACT_BYTES`.
  */
 export class EventLog {
   readonly path: string;
@@ -353,8 +353,7 @@ export class EventLog {
     fsyncSync(this.contextFd);
     this.place(row.id, this.contextBytes, bytes.length - 1, row.context);
     this.contextBytes += bytes.length;
-    const dead = this.contextBytes - this.liveBytes;
-    if (dead > this.compactAt && dead > this.liveBytes) this.compact();
+    if (this.contextBytes - this.liveBytes > this.compactAt) this.compact();
   }
 
   /**
