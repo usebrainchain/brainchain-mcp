@@ -18,8 +18,8 @@ export const CONTEXT_MS = ANSWER_MS;
 /** BitGo's merges as the log holds them, in the form the timeline reads them, so the timeline never reads BitGo's history again. */
 export function custodyFromLog(log: EventLog, now = new Date()): CustodyBoard {
   const byCommit = new Map<string, CustodyAddition>();
-  for (const event of log.all()) {
-    if (event.kind !== "bitgo.merged" || !event.at || typeof event.detail.id !== "string") continue;
+  for (const event of log.allHeads()) {
+    if (event.kind !== "bitgo.merged" || !event.at || typeof event.detail.id !== "string" || event.ref === undefined) continue;
     const addition = byCommit.get(event.ref) ?? { addedAt: event.at, commit: event.ref, tokens: [] };
     addition.tokens.push({ id: event.detail.id, ...(event.token.name ? { name: event.token.name } : {}), ...(event.token.address ? { contract: getAddress(event.token.address) } : {}) });
     byCommit.set(event.ref, addition);
@@ -107,7 +107,7 @@ export function eventContext({ log, readers, wallets, times, worth, ms = CONTEXT
     if (!target && event.token.symbol) {
       const symbol = event.token.symbol.toUpperCase();
       const byAddress = new Map<string, { address: string; symbol: string | null; name: string | null; kinds: Set<string> }>();
-      for (const other of log.all()) {
+      for (const other of log.allHeads()) {
         if (!other.token.address || other.token.symbol?.toUpperCase() !== symbol) continue;
         const key = other.token.address.toLowerCase();
         const entry = byAddress.get(key) ?? { address: other.token.address, symbol: other.token.symbol, name: other.token.name, kinds: new Set<string>() };

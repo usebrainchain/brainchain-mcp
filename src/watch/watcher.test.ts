@@ -228,12 +228,17 @@ describe("an event's context, read in two steps", () => {
     expect(updated.map(({ id, context }) => [id, context])).toEqual([[1, { priorEvents: [], worth: { marketCapUsd: "38251409.00" } }]]);
     expect(log.query().events[0]!.context).toEqual({ priorEvents: [], worth: { marketCapUsd: "38251409.00" } });
     log.close();
-    // The update is a row of its own beside the first context, and the log opens with the event finished.
-    expect(readFileSync(join(where, "context.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { id: number; update?: true })).toEqual([
-      { id: 1, context: { priorEvents: [], pending: ["worth"] } },
-      { id: 1, update: true, context: { priorEvents: [], worth: { marketCapUsd: "38251409.00" } } },
+    // The update is a row of its own beside the first context, each keeping how many earlier events the token had, and the
+    // log opens with the event finished and the first row gone.
+    const rows = () => readFileSync(join(where, "context.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { id: number; update?: true });
+    expect(rows()).toEqual([
+      { id: 1, context: { priorEvents: 0, pending: ["worth"] } },
+      { id: 1, update: true, context: { priorEvents: 0, worth: { marketCapUsd: "38251409.00" } } },
     ]);
-    expect(new EventLog(where).all()[0]!.context).toEqual({ priorEvents: [], worth: { marketCapUsd: "38251409.00" } });
+    const again = new EventLog(where);
+    expect(again.all()[0]!.context).toEqual({ priorEvents: [], worth: { marketCapUsd: "38251409.00" } });
+    expect(rows()).toEqual([{ id: 1, update: true, context: { priorEvents: 0, worth: { marketCapUsd: "38251409.00" } } }]);
+    again.close();
   });
 
   it("sends events found together within one first deadline, not one deadline after another", async () => {

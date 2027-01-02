@@ -491,8 +491,13 @@ export class Deliveries {
       if (batch.updates.length) watch.updates = watch.updates?.filter((id) => !batch.updates.includes(id));
       watch.cursor = Math.max(watch.cursor, batch.cursor);
       this.dirty = true;
-      // Finished while it was on its way: the finished context follows.
-      for (const { event, context } of batch.events) if (Array.isArray(context.pending) && !Array.isArray(event.context.pending)) this.update(event, context);
+      // Finished while it was on its way: the finished context follows. What went out is a copy read from the log, so the
+      // log is read again for the context the event has now.
+      for (const { event, context } of batch.events) {
+        if (!Array.isArray(context.pending)) continue;
+        const now = this.options.log.event(event.id);
+        if (now && !Array.isArray(now.context.pending)) this.update(now, context);
+      }
     }
   }
 
@@ -500,11 +505,12 @@ export class Deliveries {
   private single(watch: Watch): Batch | undefined {
     const update = watch.updates?.[0];
     if (update !== undefined) {
-      const event = this.options.log.all()[update - 1];
+      const event = this.options.log.event(update);
       return { ...(event ? { message: message(watch, event, this.clock(), true) } : {}), updates: [update], cursor: watch.cursor, events: [], about: update };
     }
-    const waiting = this.options.log.after(watch.cursor);
-    const due = waiting.find((event) => !event.baseline && matches(event, watch));
+    const waiting = this.options.log.headsAfter(watch.cursor);
+    const head = waiting.find((event) => !event.baseline && matches(event, watch));
+    const due = head && this.options.log.event(head.id)!;
     if (due) return { message: message(watch, due, this.clock()), updates: [], cursor: due.id, events: [{ event: due, context: due.context }], about: due.id };
     const cursor = waiting.at(-1)?.id ?? watch.cursor;
     return cursor > watch.cursor ? { updates: [], cursor, events: [], about: cursor } : undefined;
@@ -523,7 +529,7 @@ export class Deliveries {
     const queued = watch.updates ?? [];
     const updates: number[] = [];
     for (const id of queued) {
-      const event = this.options.log.all()[id - 1];
+      const event = this.options.log.event(id);
       const text = event && followUp(event);
       if (text && !fits(text)) break;
       if (text) take(text);
@@ -532,11 +538,12 @@ export class Deliveries {
     let cursor = watch.cursor;
     const events: Batch["events"] = [];
     if (updates.length === queued.length) {
-      for (const event of this.options.log.after(watch.cursor)) {
-        if (event.baseline || !matches(event, watch)) {
-          cursor = event.id;
+      for (const head of this.options.log.headsAfter(watch.cursor)) {
+        if (head.baseline || !matches(head, watch)) {
+          cursor = head.id;
           continue;
         }
+        const event = this.options.log.event(head.id)!;
         const text = line(event);
         if (!fits(text)) break;
         take(text);

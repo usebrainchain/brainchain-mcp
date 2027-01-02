@@ -175,7 +175,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   guardProcess(say);
 
   const release = lockStateDir(dir);
-  const log = new EventLog(dir);
+  const log = new EventLog(dir, { say });
   const state = new StateFile(dir);
   const requests = new Requests({
     validators: state.state.validators,
@@ -219,7 +219,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   let watched = new Set<string>();
   const tracked = () => {
     if (log.size !== watchedAt) {
-      watched = new Set(log.all().flatMap((event) => (event.kind !== "pool.created" && event.token.address ? [event.token.address.toLowerCase()] : [])));
+      watched = new Set(log.allHeads().flatMap((event) => (event.kind !== "pool.created" && event.token.address ? [event.token.address.toLowerCase()] : [])));
       watchedAt = log.size;
     }
     return watched;
@@ -230,7 +230,7 @@ export async function runWatch(argv: readonly string[], env: Record<string, stri
   let paged: string[] = [];
   const pageSymbols = () => {
     if (log.size !== pagedAt) {
-      paged = [...new Set(log.all().flatMap((event) => (event.kind === "robinhood.page_added" && event.token.symbol ? [event.token.symbol.toUpperCase()] : [])))];
+      paged = [...new Set(log.allHeads().flatMap((event) => (event.kind === "robinhood.page_added" && event.token.symbol ? [event.token.symbol.toUpperCase()] : [])))];
       pagedAt = log.size;
     }
     return paged;

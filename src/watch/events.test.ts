@@ -1,10 +1,12 @@
-import { appendFileSync, mkdtempSync, readFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { EventLog, kindMatches, knownKind, type Found } from "./events.js";
+import { EventLog, kindMatches, knownKind, type Found, type WatchEvent } from "./events.js";
 
 const CASHCAT = "0x020bfC650A365f8BB26819deAAbF3E21291018b4";
 const dir = () => mkdtempSync(join(tmpdir(), "brainchain-watch-"));
@@ -134,4 +136,208 @@ describe("the event log", () => {
     expect(kindMatches("bitgo.merged", "bit")).toBe(false);
     expect([knownKind("robinhood"), knownKind("maker.receipt"), knownKind("binance")]).toEqual([true, true, false]);
   });
+});
+
+/** A pool of CASHCAT's, as the chain poller records one. */
+const pool = (ref: string, more: Partial<Found> = {}): Found =>
+  found({ kind: "pool.created", source: "Uniswap v4", ref, at: "2026-12-30T10:00:00.000Z", detail: { venue: "Uniswap v4", pool: ref.replace("0x", "0xp"), fee: 0, tickSpacing: 60, pairedWith: "ETH", block: 1, transaction: ref }, ...more });
+const tx = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
+
+/** The context the watcher reads for an event: its token's earlier events, listed as eventContext lists them, and more. */
+const contextOf = (log: EventLog, event: WatchEvent, more: Record<string, unknown> = {}) => ({
+  priorEvents: log
+    .forToken(event)
+    .filter(({ id }) => id < event.id)
+    .map(({ id, kind, at, observedAt, baseline }) => ({ id, kind, at, observedAt, ...(baseline ? { baseline } : {}) })),
+  worth: { marketCapUsd: `${event.id}.00` },
+  ...more,
+});
+
+/** What the log served before 0.29.3: every event with its context file's last row for it, lists and all. */
+function servedBefore(where: string): WatchEvent[] {
+  const lines = (name: string) => (existsSync(join(where, name)) ? readFileSync(join(where, name), "utf8").split("\n").filter((line) => line.trim()) : []);
+  const events = lines("events.jsonl").map((line) => JSON.parse(line) as WatchEvent);
+  for (const line of lines("context.jsonl")) {
+    const { id, context } = JSON.parse(line) as { id: number; context: Record<string, unknown> };
+    if (events[id - 1]) events[id - 1]!.context = context;
+  }
+  return events;
+}
+
+/**
+ * A state folder as 0.29.2 left it: `count` events, most of them pools of one token, each context listing every earlier
+ * event of its token, and a first row with its worth pending before the update that finished it.
+ */
+function before(count: number): string {
+  const where = dir();
+  const events: WatchEvent[] = [];
+  const contexts: string[] = [];
+  const log = new EventLog(mkdtempSync(join(tmpdir(), "brainchain-watch-scratch-")));
+  for (let i = 1; i <= count; i++) {
+    const row = i === 1 ? { ...found(), observedAt: "2026-11-19T10:00:00.000Z", baseline: true as const } : i % 50 === 0 ? { ...found({ kind: "lifi.listed", ref: `lifi#${i}`, detail: {} }), observedAt: "2026-12-30T10:00:00.000Z" } : { ...pool(tx(i)), observedAt: `2026-12-30T10:${String(i % 60).padStart(2, "0")}:00.000Z` };
+    const [event] = log.append([row]).written;
+    events.push(event!);
+    if (event!.baseline) continue;
+    const { worth, ...first } = contextOf(log, event!);
+    contexts.push(JSON.stringify({ id: event!.id, context: { ...first, pending: ["worth"] } }));
+    if (i % 3 !== 0) contexts.push(JSON.stringify({ id: event!.id, update: true, context: { ...first, worth } }));
+  }
+  log.close();
+  writeFileSync(join(where, "events.jsonl"), events.map((event) => `${JSON.stringify(event)}\n`).join(""));
+  writeFileSync(join(where, "context.jsonl"), contexts.map((row) => `${row}\n`).join(""));
+  return where;
+}
+
+const rowsOf = (where: string) => readFileSync(join(where, "context.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { id: number; update?: true; context: Record<string, unknown> });
+
+describe("the log on disk", () => {
+  it("keeps how many earlier events a context listed, and serves the list the log gives", () => {
+    const where = dir();
+    const log = new EventLog(where);
+    settled(log, [{ ...at("2026-11-19T09:00:00.000Z", found()), baseline: true }]);
+    for (let i = 1; i <= 5; i++) {
+      const [event] = log.append([at(`2026-12-30T10:0${i}:00.000Z`, pool(tx(i)))]).written;
+      log.settle(event!.id, contextOf(log, event!));
+    }
+    const served = log.query({ baseline: true, limit: 1000 }).events;
+    expect(served.map(({ id, context }) => [id, (context.priorEvents as { id: number }[] | undefined)?.map(({ id }) => id)])).toEqual([[1, undefined], [2, [1]], [3, [1, 2]], [4, [1, 2, 3]], [5, [1, 2, 3, 4]], [6, [1, 2, 3, 4, 5]]]);
+    expect(served[1]!.context.priorEvents).toEqual([{ id: 1, kind: "bitgo.merged", at: "2026-07-28T07:09:00.000Z", observedAt: "2026-11-19T09:00:00.000Z", baseline: true }]);
+    expect(rowsOf(where).map(({ context }) => context.priorEvents)).toEqual([1, 2, 3, 4, 5]);
+    log.close();
+    const again = new EventLog(where);
+    expect(again.query({ baseline: true, limit: 1000 }).events).toEqual(served);
+    again.close();
+  });
+
+  it("keeps a list of earlier events the log does not give as it was written", () => {
+    const where = dir();
+    const log = new EventLog(where);
+    settled(log, [at("2026-11-19T09:00:00.000Z", found())]);
+    const [event] = log.append([at("2026-12-30T10:00:00.000Z", pool(tx(1)))]).written;
+    // Fields in another order, or one missing, are not the list the log gives: the context says what it said.
+    const listed = [{ kind: "bitgo.merged", id: 1, at: "2026-07-28T07:09:00.000Z", observedAt: "2026-11-19T09:00:00.000Z" }];
+    log.settle(event!.id, { priorEvents: listed });
+    expect(JSON.stringify(log.query().events.at(-1)!.context)).toBe(JSON.stringify({ priorEvents: listed }));
+    log.close();
+    expect(rowsOf(where).at(-1)!.context.priorEvents).toEqual(listed);
+  });
+
+  it("rewrites a context file from before 0.29.3 once, to one row an event, and serves every event as it was served", () => {
+    const where = before(300);
+    const expected = servedBefore(where);
+    const legacy = statSync(join(where, "context.jsonl")).size;
+    const log = new EventLog(where);
+    const all = log.all();
+    expect(all.map((event) => JSON.stringify(event))).toEqual(expected.map((event) => JSON.stringify(event)));
+    const rows = rowsOf(where);
+    expect(rows.map(({ id }) => id)).toEqual(expected.filter(({ baseline }) => !baseline).map(({ id }) => id));
+    expect(rows.every(({ context }) => typeof context.priorEvents === "number")).toBe(true);
+    const compacted = readFileSync(join(where, "context.jsonl"));
+    expect(compacted.length).toBeLessThan(legacy / 20);
+    log.close();
+    // Opened again, there is nothing to rewrite.
+    const again = new EventLog(where);
+    expect(readFileSync(join(where, "context.jsonl")).equals(compacted)).toBe(true);
+    expect(again.all().map((event) => JSON.stringify(event))).toEqual(expected.map((event) => JSON.stringify(event)));
+    again.close();
+  });
+
+  it("finishes a rewrite that stopped before its rename from the file it left whole", () => {
+    const where = before(120);
+    const expected = servedBefore(where).map((event) => JSON.stringify(event));
+    const legacy = readFileSync(join(where, "context.jsonl"));
+    writeFileSync(join(where, "context.jsonl.next"), legacy.subarray(0, 1000));
+    const log = new EventLog(where);
+    expect(existsSync(join(where, "context.jsonl.next"))).toBe(false);
+    expect(log.all().map((event) => JSON.stringify(event))).toEqual(expected);
+    log.close();
+  });
+
+  it("rewrites the context file while running once its dead rows outgrow the live ones", () => {
+    const where = dir();
+    const log = new EventLog(where, { compactAt: 2_000 });
+    for (let i = 1; i <= 40; i++) {
+      const [event] = log.append([at("2026-12-30T10:00:00.000Z", pool(tx(i)))]).written;
+      log.settle(event!.id, { ...contextOf(log, event!), pending: ["worth"] });
+      log.update(event!.id, contextOf(log, event!));
+    }
+    const { context, live } = log.bytes;
+    expect(context).toBeLessThan(2 * live + 2_000);
+    expect(rowsOf(where).length).toBeLessThan(80);
+    expect(log.unfinished()).toEqual([]);
+    const served = log.all();
+    expect(served.map(({ context }) => context.worth)).toEqual(Array.from({ length: 40 }, (_, i) => ({ marketCapUsd: `${i + 1}.00` })));
+    log.close();
+    expect(new EventLog(where).all()).toEqual(served);
+  });
+
+  it("grows by the events a token has, not by their square", () => {
+    const where = dir();
+    const log = new EventLog(where);
+    const { written } = log.append(Array.from({ length: 1_000 }, (_, i) => at("2026-12-30T10:00:00.000Z", pool(tx(i + 1)))));
+    for (const event of written) log.settle(event.id, contextOf(log, event));
+    // Listed whole, as before, the contexts of one token's 1,000 pools would be some 50 MB.
+    expect(statSync(join(where, "context.jsonl")).size).toBeLessThan(1_000 * 100);
+    expect((log.query({ limit: 1 }).events[0]!.context.priorEvents as unknown[]).length).toBe(999);
+    log.close();
+  }, 60_000);
+
+  it("tells apart two events whose keys share a hash, and still knows each", () => {
+    const log = new EventLog(dir());
+    // These two refs give dedupe keys with the same 31-bit hash.
+    const [a, b] = ["0x000000000000000000000000000000000000000000000000000000000000a7a9", "0x0000000000000000000000000000000000000000000000000000000000020b9b"];
+    expect(settled(log, [at("2026-12-30T10:00:00.000Z", pool(a))])).toHaveLength(1);
+    expect(settled(log, [at("2026-12-30T10:00:00.000Z", pool(b))])).toHaveLength(1);
+    expect(settled(log, [at("2026-12-30T10:01:00.000Z", pool(a)), at("2026-12-30T10:01:00.000Z", pool(b))])).toEqual([]);
+    expect([log.has(pool(a)), log.has(pool(b)), log.has(pool(tx(3)))]).toEqual([true, true, false]);
+    log.close();
+  });
+});
+
+describe("a rewrite of the context file stopped at any point", () => {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  let built: string;
+
+  beforeAll(() => {
+    built = mkdtempSync(join(root, "node_modules", ".events-test-"));
+    execFileSync(join(root, "node_modules", ".bin", "tsc"), ["-p", join(root, "tsconfig.json"), "--outDir", built], { stdio: "pipe" });
+    writeFileSync(join(built, "open.mjs"), 'const { EventLog } = await import("./watch/events.js");\nnew EventLog(process.argv[2]).close();\n');
+  }, 120_000);
+
+  afterAll(() => {
+    if (built) rmSync(built, { recursive: true, force: true });
+  });
+
+  /** Opens the log in a process of its own and kills it once the rewrite's file has `bytes` in it, or it exits first. */
+  const killedAt = (where: string, bytes: number) =>
+    new Promise<boolean>((resolve) => {
+      const child = spawn(process.execPath, [join(built, "open.mjs"), where], { stdio: "ignore" });
+      const next = join(where, "context.jsonl.next");
+      const watch = () => {
+        if (child.exitCode !== null) return resolve(false);
+        if (existsSync(next) && statSync(next).size >= bytes) {
+          child.kill("SIGKILL");
+          return child.once("exit", () => resolve(true));
+        }
+        setImmediate(watch);
+      };
+      watch();
+    });
+
+  it("leaves the old file or the new one, and the next start finishes it", async () => {
+    const where = before(500);
+    const legacy = readFileSync(join(where, "context.jsonl"));
+    const expected = servedBefore(where).map((event) => JSON.stringify(event));
+    let killed = 0;
+    for (const bytes of [0, 1, 4_096, 20_000, 60_000]) {
+      if (await killedAt(where, bytes)) killed++;
+      const now = readFileSync(join(where, "context.jsonl"));
+      if (!now.equals(legacy)) break;
+    }
+    expect(killed).toBeGreaterThan(0);
+    const log = new EventLog(where);
+    expect(log.all().map((event) => JSON.stringify(event))).toEqual(expected);
+    expect(rowsOf(where).every(({ context }) => typeof context.priorEvents === "number")).toBe(true);
+    log.close();
+  }, 120_000);
 });
