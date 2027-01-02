@@ -877,16 +877,19 @@ describe("the swarm tool's input", () => {
     expect(() => checkSwarm({ ...bestOf, parts: split.parts })).toThrow("parts is not for a best_of swarm, which takes brief and size.");
     expect(() => checkSwarm({ ...split, size: 3 })).toThrow("size is not for a split swarm, which takes parts and combine.");
     expect(() => checkSwarm({ ...bestOf, size: 6 })).toThrow("size must be a whole number of answers from 2 to 5.");
-    expect(() => checkSwarm({ ...split, parts: [{ brief: "Only one." }] })).toThrow("parts must list 2 to 5 parts; this lists 1.");
+    expect(() => checkSwarm({ ...split, parts: [{ brief: "Only one." }] })).toThrow(/^parts must list 2 to 5 parts; this lists 1\. Nothing was signed or charged\.$/);
     expect(() => checkSwarm({ ...split, parts: [{ brief: "A" }, { brief: "B", private: true }] })).toThrow("parts[1] takes only brief, title and levels, not private.");
-    expect(() => checkSwarm({ ...bestOf, budget_usd: undefined })).toThrow(/budget_usd is required/);
-    expect(() => checkSwarm({ ...bestOf, budget_usd: "3.0000001" })).toThrow(/at most 6 decimals/);
+    expect(() => checkSwarm({ ...bestOf, budget_usd: undefined })).toThrow(/^budget_usd is required: the most you will pay, in US dollars\. Nothing was signed or charged\.$/);
+    expect(() => checkSwarm({ ...bestOf, budget_usd: "3.0000001" })).toThrow(/at most 6 decimals\. Nothing was signed or charged\.$/);
     expect(() => checkSwarm({ ...bestOf, private: true })).toThrow(/private/);
+    // A credential refusal already says nothing was sent or paid, so it gains no second sentence saying so.
+    const key = `sk-ant-api03-${"c".repeat(40)}`;
+    expect(() => checkSwarm({ ...bestOf, brief: `Use ${key}.` })).toThrow(/^brief contains .+ Remove or replace it, then send again\.$/);
     expect(checkSwarm({ ...split, budget_usd: "4.5" })).toMatchObject({ mode: "split", tasks: 4, budget: 4_500_000n });
   });
 
   it("refuses a split over what BrainChain reads in one request before anything is quoted, counting bytes as sent", () => {
-    const limit = /the limit is 163,776, so that it fits with budget_usd in the 160 KiB BrainChain reads in one request\. Shorten the parts or the combine\.$/;
+    const limit = /the limit is 163,776\. Shorten the parts or the combine\. Nothing was signed or charged\.$/;
     // Each part is within a task's limits, and five of them with a long combine are not within one request.
     const ascii = "The note covers the new search and how to turn it on. ".repeat(560);
     expect(ascii.length).toBeLessThan(32_000);

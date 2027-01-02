@@ -924,9 +924,19 @@ function dollars(name: string, value: unknown): bigint {
 
 /**
  * A swarm request as the desk reads one, checked before it is quoted: each member's brief within a task's limits, the
- * fields of the other mode left out, and no credential anywhere, since every brief is published.
+ * fields of the other mode left out, and no credential anywhere, since every brief is published. Whatever is wrong is
+ * found before the desk is asked anything, so each refusal says that nothing was signed or charged.
  */
 export function checkSwarm(input: Record<string, unknown>): SwarmRequest {
+  try {
+    return swarmRequest(input);
+  } catch (error) {
+    const said = error instanceof Error ? error.message : String(error);
+    throw new Error(/nothing was/i.test(said) ? said : `${said} Nothing was signed or charged.`);
+  }
+}
+
+function swarmRequest(input: Record<string, unknown>): SwarmRequest {
   refuseUnknownFields(input, HIRE_SWARM_INPUT);
   const title = oneLine("title", input.title);
   const { mode } = input;
@@ -981,7 +991,7 @@ export function checkSwarm(input: Record<string, unknown>): SwarmRequest {
   const body = { mode, title, levels, parts: sent, combine };
   const bytes = Buffer.byteLength(JSON.stringify(body));
   if (bytes > MAX_SWARM_BYTES) {
-    throw new Error(`The swarm is ${count(bytes)} bytes as JSON, its parts and combine together; the limit is ${count(MAX_SWARM_BYTES)}, so that it fits with budget_usd in the 160 KiB BrainChain reads in one request. Shorten the parts or the combine.`);
+    throw new Error(`The swarm is ${count(bytes)} bytes as JSON, its parts and combine together; the limit is ${count(MAX_SWARM_BYTES)}. Shorten the parts or the combine.`);
   }
   refuseCredentials([...fields, ["combine", combine]]);
   return { mode, tasks: sent.length + 1, budget, body };
