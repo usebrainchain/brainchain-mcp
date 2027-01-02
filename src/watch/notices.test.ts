@@ -109,6 +109,18 @@ describe("a venue's announcements", () => {
     ]);
   });
 
+  it("read Bitget's announcements as it gives them now: under a list beside a cursor, dated by createdTime", () => {
+    const { cTime, ...rest } = item("7", "Bitget lists Pons (PONS) in the Innovation Zone");
+    const body = JSON.stringify({ code: "00000", msg: "success", requestTime: 1798852140803, data: { list: [{ ...rest, annDesc: "coin_listings", createdTime: cTime, language: "en_US" }], cursor: "7" } });
+    expect(BITGET_NOTICES.parse(body)).toEqual([{ id: "7", title: "Bitget lists Pons (PONS) in the Innovation Zone", url: "https://www.bitget.com/en/support/articles/7", at: Date.parse("2026-09-07T10:00:00Z"), named: namedIn("Bitget lists Pons (PONS) in the Innovation Zone") }]);
+    expect(BITGET_NOTICES.parse(JSON.stringify({ code: "00000", msg: "success", data: [item("7", "Bitget lists Pons (PONS) in the Innovation Zone")] }))).toEqual(BITGET_NOTICES.parse(body));
+  });
+
+  it("say what Bitget answered when it refuses", () => {
+    expect(() => BITGET_NOTICES.parse(JSON.stringify({ code: "40037", msg: "Apikey does not exist", data: null }))).toThrow('Bitget did not answer with its announcements: it answered code 40037, "Apikey does not exist".');
+    expect(() => BITGET_NOTICES.parse(JSON.stringify({ code: "00000", msg: "success", data: { cursor: "1" } }))).toThrow("Bitget did not answer with its announcements.");
+  });
+
   it("fail a read whose answer is not the announcements", async () => {
     const { run, status } = harness(BITGET_NOTICES, { [BITGET]: () => new Response("<html>busy</html>") });
     await run();
