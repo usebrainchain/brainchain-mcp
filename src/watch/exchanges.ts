@@ -2,7 +2,7 @@ import { getAddress, zeroAddress } from "viem";
 
 import { folded } from "../dataset/rows.js";
 import { label } from "../history.js";
-import type { EventLog, EventToken, Found, WatchEvent } from "./events.js";
+import type { EventHead, EventLog, EventToken, Found } from "./events.js";
 import type { Requests } from "./http.js";
 import type { Poller } from "./watcher.js";
 
@@ -26,7 +26,7 @@ export interface Universe {
 
 const isToken = (address: string | null): address is string => address !== null && /^0x[0-9a-fA-F]{40}$/.test(address) && address.toLowerCase() !== zeroAddress;
 
-export function universeOf(events: readonly WatchEvent[]): Universe {
+export function universeOf(events: readonly EventHead[]): Universe {
   const byAddress = new Map<string, KnownToken>();
   const named = new Map<string, Map<string, string>>();
   for (const { kind, token, source, detail } of events) {
@@ -52,7 +52,7 @@ export function universeFrom(log: EventLog): () => Universe {
   let universe: Universe | undefined;
   return () => {
     if (!universe || log.size !== size) {
-      universe = universeOf(log.all());
+      universe = universeOf(log.allHeads());
       size = log.size;
     }
     return universe;

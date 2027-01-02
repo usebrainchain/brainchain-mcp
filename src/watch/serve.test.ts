@@ -72,6 +72,15 @@ describe("GET /events", () => {
     expect(((await get(new URL(`/events?tokens=${CASHCAT.toLowerCase()}&baseline=1`, base))).body.events as { id: number }[]).map(({ id }) => id)).toEqual([1, 2, 3]);
   });
 
+  it("writes each page an event at a time, the same bytes as the page stringified whole", async () => {
+    const { base, log } = await serving();
+    for (const query of ["", "?baseline=1", "?since=0&baseline=1&limit=2", "?tokens=pons", "?since=9"]) {
+      const text = await (await fetch(new URL(`/events${query}`, base))).text();
+      const page = log.query(eventsQuery(new URL(`http://x/events${query}`).searchParams));
+      expect(text).toBe(`${JSON.stringify({ readAt: "2026-11-19T13:00:00.000Z", ...page })}\n`);
+    }
+  });
+
   it("says what is wrong with a query, and serves nothing else", async () => {
     const { base } = await serving();
     for (const [query, error] of [

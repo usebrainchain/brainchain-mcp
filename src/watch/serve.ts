@@ -297,6 +297,18 @@ function watchRequest(body: unknown): { url: string; kinds?: string[]; tokens?: 
   }
 }
 
+/** Resolves once a response can take more, or is closed. */
+const drained = (response: ServerResponse) =>
+  new Promise<void>((resolve) => {
+    const done = () => {
+      response.off("drain", done);
+      response.off("close", done);
+      resolve();
+    };
+    response.on("drain", done);
+    response.on("close", done);
+  });
+
 const bearer = (request: IncomingMessage) => /^Bearer ([\w-]{20,255})$/.exec(request.headers.authorization ?? "")?.[1];
 
 export interface Served {
@@ -341,6 +353,23 @@ export function serveEvents({ log, pools, names, health, adminToken, deliveries,
     response.writeHead(status, { ...HEADERS, ...extra, "Content-Type": "application/json; charset=utf-8" });
     response.end(`${JSON.stringify(value)}\n`);
   };
+  /**
+   * The answer of `GET /events`, the same bytes as the page stringified whole, written an event at a time and each only
+   * once the client has taken the last: every event lists its token's earlier events, so a page of a busy token's events
+   * grows with the token's history, and built whole it is held in memory whole.
+   */
+  const sendPage = async (response: ServerResponse, readAt: string, { ids, next, more }: { ids: readonly number[]; next: number; more: boolean }) => {
+    response.writeHead(200, { ...HEADERS, ...OPEN, "Content-Type": "application/json; charset=utf-8" });
+    let open = true;
+    response.once("close", () => (open = false));
+    const write = (text: string) => (response.write(text) || !open ? undefined : drained(response));
+    await write(`{"readAt":${JSON.stringify(readAt)},"events":[`);
+    for (const [i, id] of ids.entries()) {
+      if (!open) return;
+      await write(`${i ? "," : ""}${JSON.stringify(log.event(id))}`);
+    }
+    response.end(`],"next":${JSON.stringify(next)},"more":${JSON.stringify(more)}}\n`);
+  };
   const frame = (event: WatchEvent) => `id: ${event.id}\nevent: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n`;
 
   /** Writes to a stream, closing it once its client has fallen this far behind. */
@@ -363,9 +392,9 @@ export function serveEvents({ log, pools, names, health, adminToken, deliveries,
     response.writeHead(200, head);
     response.write("retry: 5000\n\n");
     const open = { response, address, wanted, cursor: resume === undefined ? log.publishedThrough : Number(resume) };
-    const backlog = log.after(open.cursor).filter((event) => !event.baseline && matches(event, wanted));
+    const backlog = log.headsAfter(open.cursor).filter((event) => !event.baseline && matches(event, wanted));
     if (backlog.length > limits.replay) response.write(`event: gap\ndata: ${JSON.stringify({ skipped: backlog.length - limits.replay, readWith: "GET /events?since=" })}\n\n`);
-    for (const event of backlog.slice(-limits.replay)) push(open, frame(event));
+    for (const { id } of backlog.slice(-limits.replay)) push(open, frame(log.event(id)!));
     open.cursor = Math.max(open.cursor, log.publishedThrough);
     streams.add(open);
     const beat = setInterval(() => push(open, ": keepalive\n\n"), KEEPALIVE_MS);
@@ -407,7 +436,7 @@ export function serveEvents({ log, pools, names, health, adminToken, deliveries,
       const summary = { ok: state.ok, events: state.events, sources: Object.fromEntries(Object.entries(sources).map(([name, { failures = 0, baselined }]) => [name, { reading: failures < 3, baselined: baselined === true }])), ...routes };
       return send(response, state.ok ? 200 : 503, admin ? { ...state, ...routes } : summary, admin ? {} : OPEN);
     }
-    if (url.pathname === "/events" && reading) return send(response, 200, { readAt: new Date(clock()).toISOString(), ...log.query(eventsQuery(url.searchParams)) }, OPEN);
+    if (url.pathname === "/events" && reading) return sendPage(response, new Date(clock()).toISOString(), log.select(eventsQuery(url.searchParams)));
     if (url.pathname === "/events/stream" && reading) return stream(request, response, url, address);
     if (url.pathname === "/pools" && reading) {
       if (!pools) throw new HttpError(404, "This watcher keeps no pool index: it fills one only with a private RPC in BRAINCHAIN_WATCH_RPC.");
@@ -539,11 +568,14 @@ export function serveEvents({ log, pools, names, health, adminToken, deliveries,
   return {
     server,
     publish(events) {
+      // An event lists its token's earlier events, so its frame is written once for every stream that takes it.
+      const frames = new Map<number, string>();
+      const framed = (event: WatchEvent) => frames.get(event.id) ?? frames.set(event.id, frame(event)).get(event.id)!;
       for (const open of streams) {
         for (const event of events) {
           if (event.id <= open.cursor) continue;
           open.cursor = event.id;
-          if (!event.baseline && matches(event, open.wanted)) push(open, frame(event));
+          if (!event.baseline && matches(event, open.wanted)) push(open, framed(event));
         }
       }
     },
