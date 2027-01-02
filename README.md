@@ -27,7 +27,7 @@ Requires Node 22 or later. To try grading before you fund a wallet, start with [
 
    This saves a new key in `~/.brainchain/payer.key`, readable only by your account, and prints the wallet's address. The key itself is never printed.
 
-2. Send 1 USDC on Base to that address. That pays for one task or four grades. No ETH is needed, because each payment is a signature. Run the same command again to check the balance.
+2. Send 1 USDC on Base to that address. That pays for one task or four grades. The smallest swarm is two tasks, so send 2 USDC to hire one. No ETH is needed, because each payment is a signature. Run the same command again to check the balance.
 
 3. Add the server. `init` prints the line for Claude Code, Cursor and VS Code. For Claude Code:
 
@@ -437,6 +437,20 @@ What a reply looks like before you pay for one. The ids, hashes, times and figur
 ```
 
 `levels` holds Jev's figures, and `passProbability` is the grading panel's, or 0 when the result fails the brief's tests. When it differs from the passing levels' sum, `next` says why. On testnet `decision` has no `page`, and `next` points to `decision.record`.
+
+`brainchain_hire_swarm` once it has paid for a best of 3:
+
+```json
+{
+  "order": "0x4b1e…07ac",
+  "status": "/x402/swarms/0x4b1e…07ac",
+  "state": "paid",
+  "tasks": 3,
+  "price": "3 USDC",
+  "statusUrl": "https://brain.usebrainchain.com/x402/swarms/0x4b1e…07ac",
+  "next": "BrainChain is posting the swarm's members as tasks. Read it with brainchain_get_swarm: it finishes once every member has settled, which takes hours."
+}
+```
 
 ## A token's public history at any date
 

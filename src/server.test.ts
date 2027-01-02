@@ -705,7 +705,7 @@ describe("wallet", () => {
       [
         `${address} pays for tasks in test USDG on Robinhood Chain testnet.`,
         limits,
-        "It holds 0 test USDG. A task costs 1 test USDG, so send at least 1 test USDG to it on Robinhood Chain testnet before posting.",
+        "It holds 0 test USDG. A task costs 1 test USDG, so send at least 1 test USDG to it on Robinhood Chain testnet before posting. The smallest swarm is two tasks, so a swarm needs at least 2 test USDG.",
         `Permit2 is not approved to spend enough of its test USDG for a task. Run \`${approve}\` once; it needs a little ETH on Robinhood Chain testnet, and the wallet holds 0 ETH there.`,
       ].join("\n"),
     );
@@ -738,7 +738,7 @@ describe("wallet", () => {
         `${address} pays for tasks in test USDG on Robinhood Chain testnet.`,
         limits.replace("1 test USDG per task", "0.5 test USDG per task"),
         "BRAINCHAIN_MAX_PRICE_UNITS lets this server pay at most 0.5 test USDG at a time, under the 1 test USDG a task costs, so posts will be refused until it is raised.",
-        "It holds 0 test USDG. A task costs 1 test USDG, so send at least 1 test USDG to it on Robinhood Chain testnet before posting.",
+        "It holds 0 test USDG. A task costs 1 test USDG, so send at least 1 test USDG to it on Robinhood Chain testnet before posting. The smallest swarm is two tasks, so a swarm needs at least 2 test USDG.",
         `Permit2 is not approved to spend enough of its test USDG for a task. Run \`${approve}\` once; it needs a little ETH on Robinhood Chain testnet, and the wallet holds 0 ETH there.`,
       ].join("\n"),
     );

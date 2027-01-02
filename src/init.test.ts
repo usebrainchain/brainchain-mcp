@@ -61,7 +61,7 @@ describe("init", () => {
       "",
       `${address} pays for tasks in USDC on Base.`,
       "Limits: 1 USDC per task or grade (BRAINCHAIN_MAX_PRICE_UNITS), 10 USDC per server run (BRAINCHAIN_BUDGET_UNITS), no daily limit (BRAINCHAIN_DAILY_UNITS), 10 USDG per bond (BRAINCHAIN_MAX_BOND_UNITS).",
-      "It holds 0 USDC. A task costs 1 USDC, so send at least 1 USDC to it on Base before posting.",
+      "It holds 0 USDC. A task costs 1 USDC, so send at least 1 USDC to it on Base before posting. The smallest swarm is two tasks, so a swarm needs at least 2 USDC.",
       "It needs no ETH: each payment is a signature.",
       "",
     ]);
@@ -82,7 +82,7 @@ describe("init", () => {
     expect(empty).toHaveBeenCalledWith(expect.objectContaining({ payOn: "base", network: "eip155:8453" }), ADDRESS);
     expect(first.code).toBe(1);
     expect(first.text).toContain(`${path} already holds a key, and init never replaces one. This is its wallet:\n\n${ADDRESS} pays for tasks in USDC on Base.`);
-    expect(first.text).toContain(`It holds 0 USDC. A task costs 1 USDC, so send at least 1 USDC to it on Base before posting.\nRun \`BRAINCHAIN_PAYER_KEY_FILE=${path} npx -y brainchain-mcp@0.0.0-test init\` again to check.`);
+    expect(first.text).toContain(`It holds 0 USDC. A task costs 1 USDC, so send at least 1 USDC to it on Base before posting. The smallest swarm is two tasks, so a swarm needs at least 2 USDC.\nRun \`BRAINCHAIN_PAYER_KEY_FILE=${path} npx -y brainchain-mcp@0.0.0-test init\` again to check.`);
     expect(first.text).not.toContain(KEY);
 
     const funded = await runInit(env, "0.0.0-test", { funds: holding({ balance: 1_000_000n, eth: 0n }), platform: "linux" });
@@ -98,7 +98,7 @@ describe("init", () => {
     const env = { BRAINCHAIN_NETWORK: "testnet", BRAINCHAIN_PAY_ON: "robinhood" };
     const { text, code } = await runInit(env, "0.0.0-test", { funds: holding(new Error("unused")), platform: "darwin" });
     expect(code).toBe(0);
-    expect(text).toContain("It holds 0 test USDG. A task costs 1 test USDG, so send at least 1 test USDG to it on Robinhood Chain testnet before posting.");
+    expect(text).toContain("It holds 0 test USDG. A task costs 1 test USDG, so send at least 1 test USDG to it on Robinhood Chain testnet before posting. The smallest swarm is two tasks, so a swarm needs at least 2 test USDG.");
     expect(text).toContain(
       "Run `BRAINCHAIN_NETWORK=testnet BRAINCHAIN_PAY_ON=robinhood BRAINCHAIN_PAYER_KEY_FILE=~/.brainchain/payer.key npx -y brainchain-mcp@0.0.0-test approve` once; it needs a little ETH on Robinhood Chain testnet",
     );

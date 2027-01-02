@@ -228,7 +228,9 @@ export function walletReport(config: Config, address: string, funds: WalletFunds
   const ceiling = config.maxPrice > PRICE.task;
   const need = postNeeds(config);
   const missing = `send at least ${formatUnits(need - balance)} ${config.token} to it on ${config.chain}`;
-  const short = balance >= need ? "" : ceiling ? ` A task costs ${config.terms.cost}; ${missing} to cover that.` : ` A task costs ${config.terms.cost}, so ${missing} before posting.`;
+  // The smallest swarm, best of 2, is two tasks.
+  const swarm = ` The smallest swarm is two tasks, so a swarm needs at least ${formatUnits(2n * PRICE.task)} ${config.token}.`;
+  const short = balance >= need ? "" : ceiling ? ` A task costs ${config.terms.cost}; ${missing} to cover that.` : ` A task costs ${config.terms.cost}, so ${missing} before posting.${swarm}`;
   lines.push(`It holds ${formatUnits(balance)} ${config.token}.${short}`);
   if (allowance !== undefined) {
     if (allowance >= maxUint256 / 2n) lines.push(`Permit2 may spend any amount of its ${config.token}.`);
