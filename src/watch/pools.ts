@@ -148,23 +148,26 @@ export class PoolIndex {
     this.filled = this.checkpoint.through > INDEX_FROM && !this.checkpoint.live;
   }
 
-  /** Reads the file's lines into the in-memory index. */
+  /**
+   * Reads the file's lines into the in-memory index. Each line is decoded on its own: a string of each whole megabyte
+   * read piled up tens of megabytes between collections at start, on top of the event log.
+   */
   private load(): void {
     const chunk = Buffer.alloc(1 << 20);
     let offset = 0;
+    // The start of a line the last read ended inside; one byte is one character in latin1.
     let rest = "";
-    let restAt = 0;
     for (;;) {
       const read = readSync(this.fd, chunk, 0, chunk.length, offset);
       if (read === 0) break;
-      const text = rest + chunk.toString("latin1", 0, read);
+      const part = chunk.subarray(0, read);
       let start = 0;
-      for (let end = text.indexOf("\n"); end !== -1; end = text.indexOf("\n", start)) {
-        this.note(text.slice(start, end), restAt + start);
+      for (let end = part.indexOf(0x0a); end !== -1; end = part.indexOf(0x0a, start)) {
+        this.note(rest + part.toString("latin1", start, end), offset - rest.length + start);
+        rest = "";
         start = end + 1;
       }
-      restAt += start;
-      rest = text.slice(start);
+      rest += part.toString("latin1", start);
       offset += read;
     }
     this.size = offset;

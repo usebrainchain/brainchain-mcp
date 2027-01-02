@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createPublicClient, getAddress, http, parseAbiItem, toHex, type PublicClient } from "viem";
 
 import { parseCall, type IndexedCall } from "../calls.js";
-import { parseJsonl } from "../dataset/format.js";
+import { jsonLines } from "./jsonl.js";
 import type { ProblemsLive } from "./problems.js";
 
 export const BRAIN_URL = "https://brain.usebrainchain.com";
@@ -59,7 +59,7 @@ export class CallIndex {
     this.brain = (options.brain ?? BRAIN_URL).replace(/\/$/, "");
     this.client = options.client ?? createPublicClient({ transport: http(BRAINCHAIN_RPC, { timeout: 20_000, retryCount: 2 }) });
     this.fetchImpl = options.fetch ?? fetch;
-    for (const row of existsSync(this.path) ? parseJsonl<IndexedCall & { answer?: string }>(readFileSync(this.path, "utf8")) : []) {
+    for (const row of jsonLines(this.path) as Generator<IndexedCall & { answer?: string }>) {
       // The one call kept before the release carries Jev's answer, not whether the grade was accepted: it was not.
       const { answer: _, ...call } = row;
       this.keep({ ...call, accepted: call.accepted ?? false });
