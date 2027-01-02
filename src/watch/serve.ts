@@ -568,11 +568,14 @@ export function serveEvents({ log, pools, names, health, adminToken, deliveries,
   return {
     server,
     publish(events) {
+      // An event lists its token's earlier events, so its frame is written once for every stream that takes it.
+      const frames = new Map<number, string>();
+      const framed = (event: WatchEvent) => frames.get(event.id) ?? frames.set(event.id, frame(event)).get(event.id)!;
       for (const open of streams) {
         for (const event of events) {
           if (event.id <= open.cursor) continue;
           open.cursor = event.id;
-          if (!event.baseline && matches(event, open.wanted)) push(open, frame(event));
+          if (!event.baseline && matches(event, open.wanted)) push(open, framed(event));
         }
       }
     },
