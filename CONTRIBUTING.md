@@ -12,7 +12,7 @@ npm run build
 npm test
 ```
 
-The tests need no key and no wallet. To try a change in a client, run your build in place of the `npx` command, for example `node /path/to/brainchain-mcp/dist/index.js`, and set `BRAINCHAIN_NETWORK=testnet` to pay with test tokens. The README's testnet section says how to fund a test wallet.
+The tests need no key and no wallet. To try a change in a client, run your build in place of the `npx` command, for example `node /path/to/brainchain-mcp/dist/index.js`. BrainChain's testnet is paused for now, so the tools that pay run only on mainnet.
 
 The reference seller has its own suite:
 

@@ -106,6 +106,15 @@ export const firstLine = (error: unknown) => (error instanceof Error ? error.mes
 /** Text from the desk or a library, ended as a sentence so what this server adds after it reads apart. */
 export const sentence = (text: string) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
 
+/**
+ * What BrainChain said when it could not answer just now, in its own words when it gave any, such as why a network is
+ * closed; otherwise the status, with `busy` after it, and the next step.
+ */
+function unavailable(view: Record<string, unknown> | undefined, status: number, who: string, busy: string, again: string): { error: string; next: string } {
+  const said = typeof view?.error === "string" && view.error.trim() ? sentence(view.error) : undefined;
+  return said ? { error: said, next: again } : { error: `${who} answered ${status}.`, next: `${busy} ${again}` };
+}
+
 /** A library's error in a few words: the HTTP status or the node's own refusal when there is one, else the error's first line. */
 export function brief(error: unknown): string {
   for (let cause = error; cause instanceof Error; cause = cause.cause) {
@@ -535,7 +544,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
 
     await unreserve(payment);
     if (response.status === 402 || response.status === 412) throw new PaymentRefused(await explainRefusal(kind, refusalCode(response.status, reply), PRICE[kind], payment.permit2));
-    throw new Error(typeof reply.error === "string" && reply.error.trim() ? `${sentence(reply.error)} Nothing was charged.` : `The desk answered ${response.status}. Nothing was charged.`);
+    const said = typeof reply.error === "string" && reply.error.trim() ? sentence(reply.error) : `The desk answered ${response.status}.`;
+    throw new Error(/Nothing was charged/.test(said) ? said : `${said} Nothing was charged.`);
   }
 
   /**
@@ -807,7 +817,9 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       if (said && reason && reason !== NO_ROUTE) throw new Unknown(reason);
       return undefined;
     }
-    if (response.status >= 500 || RETRY_LATER.has(response.status)) throw new Busy(`BrainChain answered ${response.status}: it is busy or briefly unavailable.`, retryAfter(response) ?? 60);
+    if (response.status >= 500 || RETRY_LATER.has(response.status)) {
+      throw new Busy(typeof view?.error === "string" && view.error.trim() ? sentence(view.error) : `BrainChain answered ${response.status}: it is busy or briefly unavailable.`, retryAfter(response) ?? 60);
+    }
     if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `BrainChain answered ${response.status}.`);
     if (!view) throw new Error("BrainChain's reply could not be read. Try again shortly.");
     return view;
@@ -868,7 +880,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     // BrainChain knows a sitting from the moment the desk holds its payment, and this server only passes on ids BrainChain gave.
     if (response.status === 404) throw new Error("BrainChain has no sitting with this id. Check the id: it must be one that brainchain_sit_exam returned.");
     if (response.status >= 500 || RETRY_LATER.has(response.status)) {
-      return { sitting, error: `BrainChain answered ${response.status}.`, done: false, next: "BrainChain is busy or briefly unavailable. Read the sitting again after retryAfterSeconds.", retryAfterSeconds: retryAfter(response) ?? 30 };
+      const { error, next } = unavailable(view, response.status, "BrainChain", "BrainChain is busy or briefly unavailable.", "Read the sitting again after retryAfterSeconds.");
+      return { sitting, error, done: false, next, retryAfterSeconds: retryAfter(response) ?? 30 };
     }
     // Before a sitting opens, both its address and its briefs address say where its payment stands, the briefs address with a 409.
     if (view && beforeOpening(view) && (response.ok || response.status === 409)) {
@@ -987,7 +1000,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       };
     }
     if (response.status >= 500 || RETRY_LATER.has(response.status)) {
-      return { order, error: `The desk answered ${response.status}.`, done: false, next: "The desk is busy or briefly unavailable. Read the order again after retryAfterSeconds.", retryAfterSeconds: retryAfter(response) ?? 30 };
+      const { error, next } = unavailable(view, response.status, "The desk", "The desk is busy or briefly unavailable.", "Read the order again after retryAfterSeconds.");
+      return { order, error, done: false, next, retryAfterSeconds: retryAfter(response) ?? 30 };
     }
     if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`);
     // An unreadable 2xx comes from a proxy or a dropped connection; ask again.
@@ -1057,7 +1071,8 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
       throw new NoGrade(`The desk has no grade with this id. This server sent it more than ${REPOST_AFTER_MINUTES} minutes ago, so it was never charged, and it can be sent again.`);
     }
     if (response.status >= 500 || RETRY_LATER.has(response.status)) {
-      return { grade: id, error: `The desk answered ${response.status}.`, done: false, next: "The desk is busy or briefly unavailable. Read the grade again after retryAfterSeconds.", retryAfterSeconds: retryAfter(response) ?? 30 };
+      const { error, next } = unavailable(view, response.status, "The desk", "The desk is busy or briefly unavailable.", "Read the grade again after retryAfterSeconds.");
+      return { grade: id, error, done: false, next, retryAfterSeconds: retryAfter(response) ?? 30 };
     }
     if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`);
     if (!view) return { grade: id, error: "The desk's reply could not be read.", done: false, next: "Read the grade again shortly.", retryAfterSeconds: 30 };
@@ -1306,7 +1321,10 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
         60,
       );
     }
-    if (response.status >= 500 || RETRY_LATER.has(response.status)) return later(`The desk answered ${response.status}.`, "The desk is busy or briefly unavailable. Read the swarm again after retryAfterSeconds.", retryAfter(response) ?? 30);
+    if (response.status >= 500 || RETRY_LATER.has(response.status)) {
+      const { error, next } = unavailable(view, response.status, "The desk", "The desk is busy or briefly unavailable.", "Read the swarm again after retryAfterSeconds.");
+      return later(error, next, retryAfter(response) ?? 30);
+    }
     if (!response.ok) throw new Error(typeof view?.error === "string" ? view.error : `The desk answered ${response.status}.`);
     if (!view) return later("The desk's reply could not be read.", "Read the swarm again shortly.", 30);
     return { view };

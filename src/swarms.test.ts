@@ -639,7 +639,7 @@ describe("reading a swarm", () => {
 
     // Without a wait, the first error is the answer.
     gets = 0;
-    expect(await d.getSwarm(order)).toMatchObject({ order, error: "The desk answered 503.", done: false, retryAfterSeconds: 30 });
+    expect(await d.getSwarm(order)).toEqual({ order, error: "Busy.", done: false, next: "Read the swarm again after retryAfterSeconds.", retryAfterSeconds: 30 });
     expect(gets).toBe(1);
 
     let asked = 0;
@@ -648,7 +648,7 @@ describe("reading a swarm", () => {
       return json(503, { error: "Busy." }, { "retry-after": "12" });
     }) as typeof fetch);
     const started = Date.now();
-    expect(await busy.getSwarm(order, 0.2)).toMatchObject({ order, error: "The desk answered 503.", done: false, retryAfterSeconds: 12 });
+    expect(await busy.getSwarm(order, 0.2)).toMatchObject({ order, error: "Busy.", done: false, retryAfterSeconds: 12 });
     expect(Date.now() - started).toBeGreaterThanOrEqual(190);
     expect(asked).toBeGreaterThan(2);
   });
@@ -777,6 +777,18 @@ describe("reading a swarm", () => {
     const d = desk(mock.fetchImpl);
     const { order: hired } = (await d.hireSwarm(checkSwarm(bestOf))) as { order: string };
     expect((await callTool(d, GET_SWARM_NAME, { order: hired })).isError).toBe(false);
+  });
+
+  it("passes on in the desk's own words why it cannot take or read a swarm just now", async () => {
+    const paused = "The BrainChain testnet is paused. Mainnet is open at https://brain.usebrainchain.com. Nothing was charged.";
+    const closed = desk((async () => json(503, { error: paused })) as typeof fetch);
+    const order = `0x${"ab".repeat(32)}`;
+    const read = await callTool(closed, GET_SWARM_NAME, { order });
+    expect(read.isError).toBe(true);
+    expect(JSON.parse(text(read)[0]!)).toEqual({ order, error: paused, done: false, next: "Read the swarm again after retryAfterSeconds.", retryAfterSeconds: 30 });
+    const hire = await callTool(closed, HIRE_SWARM_NAME, bestOf);
+    expect(hire.isError).toBe(true);
+    expect(JSON.parse(text(hire)[0]!)).toEqual({ error: `${paused} Hire the swarm again after retryAfterSeconds.`, retryAfterSeconds: 60 });
   });
 
   it("tells a desk with no swarm routes from one that has no such swarm", async () => {

@@ -276,6 +276,10 @@ describe("posting", () => {
       const refuse = (async () => new Response(JSON.stringify({ error }), { status: 400 })) as typeof fetch;
       await expect(desk(refuse).post(task)).rejects.toThrow(said);
     }
+    // A reason that already says nothing was charged is passed on as it is, whatever the status.
+    const paused = "The BrainChain testnet is paused. Mainnet is open at https://brain.usebrainchain.com. Nothing was charged.";
+    const closed = (async () => new Response(JSON.stringify({ error: paused }), { status: 503 })) as typeof fetch;
+    await expect(desk(closed).post(task)).rejects.toMatchObject({ message: paused });
     const { fetchImpl } = fakeDesk(() => new Response(JSON.stringify({ error: "invalid_exact_evm_nonce_already_used" }), { status: 402 }));
     await expect(desk(fetchImpl).post(task)).rejects.toThrow("The desk refused the payment: invalid_exact_evm_nonce_already_used. Nothing was charged.");
   });

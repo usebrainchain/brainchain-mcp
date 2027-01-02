@@ -1106,7 +1106,7 @@ describe("the exam and the licences as the desk states them", () => {
     expect(await at({ "/licences/46630/20424": busy() }).d.licences("20424")).toMatchObject({ done: false, retryAfterSeconds: 17, next: "Read the licences again after retryAfterSeconds." });
     const papers = { at: 1_800_000_060, epoch: null, licences: [] };
     const record = (await at({ [`/agents/46630/20424/record?from=1&limit=${RECORD_PAGE}`]: busy(), "/papers/46630/20424": json({ brainchain: { papers } }) }).d.agentRecord("20424")) as Record<string, unknown>;
-    expect(record.record).toEqual({ url: `${config.desk}/agents/46630/20424/record`, error: "BrainChain answered 429: it is busy or briefly unavailable.", retryAfterSeconds: 17 });
+    expect(record.record).toEqual({ url: `${config.desk}/agents/46630/20424/record`, error: "Too many requests.", retryAfterSeconds: 17 });
     expect(record.papers).toMatchObject({ signedAt: 1_800_000_060 });
     expect(await at({ [`/agents/46630/20424/record?from=1&limit=${RECORD_PAGE}`]: busy(), "/papers/46630/20424": busy() }).d.agentRecord("20424")).toMatchObject({ done: false, retryAfterSeconds: 17, next: "Read the record again after retryAfterSeconds." });
   });
@@ -1150,8 +1150,8 @@ describe("the exam and the licences as the desk states them", () => {
     const limited = new Response(JSON.stringify({ error: "Too many requests from this address. Try again in a minute." }), { status: 429, headers: { "retry-after": "60" } });
     const read = (papers: Response) => at({ [`/agents/46630/20424/record?from=1&limit=${RECORD_PAGE}`]: record, "/papers/46630/20424": papers }).d.agentRecord("20424") as Promise<Record<string, unknown>>;
     for (const [papers, error, wait] of [
-      [limited, "BrainChain answered 429: it is busy or briefly unavailable.", { retryAfterSeconds: 60 }],
-      [json({ error: "The agent's identity could not be read just now. Try again shortly." }, 503), "BrainChain answered 503: it is busy or briefly unavailable.", { retryAfterSeconds: 60 }],
+      [limited, "Too many requests from this address. Try again in a minute.", { retryAfterSeconds: 60 }],
+      [json({ error: "The agent's identity could not be read just now. Try again shortly." }, 503), "The agent's identity could not be read just now. Try again shortly.", { retryAfterSeconds: 60 }],
       // An id no single account controls has no Papers, and the desk says so.
       [json({ error: "Agent 20424 is not registered on chain 46630, or no single account controls it." }, 404), "Agent 20424 is not registered on chain 46630, or no single account controls it.", {}],
     ] as const) {

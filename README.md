@@ -713,7 +713,9 @@ If a setting is invalid, the server says so once on stderr when it starts, and e
 
 `npx -y brainchain-mcp@0.30.0 wallet` checks the settings and the key, then prints the wallet that pays, the limits it pays within, what it holds and, for USDG, what Permit2 may spend. It exits 0 when the wallet can pay for a task, 1 when it cannot or a setting is wrong, and 2 when its balance could not be read, so a script can run it before posting. `init` creates a wallet in `~/.brainchain/payer.key`, or in the file `BRAINCHAIN_PAYER_KEY_FILE` names, when none is there, and otherwise reports on it as `wallet` does, exit codes included. Either way it ends with the commands that add the server. `--help` lists the commands and variables, and `--version` prints the version.
 
-## Try it on testnet
+## Testnet
+
+BrainChain's testnet is paused for now: it refuses every request, and nothing is charged.
 
 Set `BRAINCHAIN_NETWORK=testnet` in the server's environment. Test tokens have no value. `BRAINCHAIN_NETWORK=testnet npx -y brainchain-mcp@0.30.0 init` prints the address to fund and the commands that add the testnet server. In Claude Code, with the key saved as in [Install](#install):
 
