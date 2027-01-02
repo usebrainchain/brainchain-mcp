@@ -170,7 +170,10 @@ const plain = (html: string) => unescape(html.replace(/<!\[CDATA\[|\]\]>/g, "").
 const tag = (item: string, name: string) => new RegExp(`<${name}[^>]*>([\\s\\S]*?)</${name}>`).exec(item)?.[1] ?? "";
 const otherMarket = (title: string) => OTHER_MARKETS.test(title);
 
-/** Bitget's coin-listing announcements, but those about copy trading, which add no market. */
+/**
+ * Bitget's coin-listing announcements, but those about copy trading, which add no market. Bitget gave the list as `data`,
+ * each dated by `cTime`, and now gives it as `data.list`, beside a cursor, each dated by `createdTime`: both are read.
+ */
 export const BITGET_NOTICES: NoticeSource = {
   name: "bitget-notices",
   venue: "Bitget",
@@ -178,11 +181,13 @@ export const BITGET_NOTICES: NoticeSource = {
   url: "https://api.bitget.com/api/v2/public/annoucements?language=en_US&annType=coin_listings",
   parse(body) {
     const answer = record(JSON.parse(body));
-    if (answer.code !== "00000") throw new Error("Bitget did not answer with its announcements.");
-    return listed(answer.data, "Bitget").flatMap((item) => {
+    if (answer.code !== "00000") throw new Error(`Bitget did not answer with its announcements: it answered code ${label(text(answer.code), 20)}, "${label(text(answer.msg), 120)}".`);
+    const data = Array.isArray(answer.data) ? answer.data : record(answer.data).list;
+    return listed(data, "Bitget").flatMap((item) => {
       const title = text(item.annTitle);
       if (!title || item.annSubType === "copy_trading" || otherMarket(title)) return [];
-      return [{ id: text(item.annId) || text(item.annUrl), title, url: text(item.annUrl), ...(ms(item.cTime) ? { at: ms(item.cTime)! } : {}), named: namedIn(title) }];
+      const at = ms(item.cTime) ?? ms(item.createdTime);
+      return [{ id: text(item.annId) || text(item.annUrl), title, url: text(item.annUrl), ...(at ? { at } : {}), named: namedIn(title) }];
     });
   },
 };
