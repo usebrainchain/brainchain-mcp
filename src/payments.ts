@@ -290,7 +290,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     const code = typeof reason === "string" ? reason.trim() : "";
     // One deadline for both reads, so a slow chain cannot hold the reply, and either can fail without the other.
     const deadline = AbortSignal.timeout(10_000);
-    // A swarm's price depends on its request, so it is the one quoted for it, never the smallest swarm's.
+    // A swarm's price depends on its request, which the empty probe does not carry, so the price quoted for this one stands.
     const [funds, quoted] = await Promise.all([options.funds ? until(deadline, options.funds()).catch(() => undefined) : undefined, kind === "swarm" ? undefined : quotedPrice(kind, deadline)]);
     const needed = quoted ?? price;
     const what = kind === "exam" ? "sitting" : kind;
@@ -1080,7 +1080,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
   async function paySwarm(request: SwarmRequest, cancel?: AbortSignal): Promise<unknown> {
     const withdrawn = "The call was cancelled before any payment was signed, so no swarm was hired. Nothing was charged.";
     if (cancel?.aborted) throw new Error(withdrawn);
-    // The wallet pays, so a key it cannot use is said before the desk is asked anything.
+    // The wallet pays, so a key it cannot use fails the call before the desk is asked anything.
     account();
     const payment: Payment = {};
     const limit = timeLimit();

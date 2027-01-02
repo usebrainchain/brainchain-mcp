@@ -234,7 +234,7 @@ const HIRE_SWARM_INPUT: Tool["inputSchema"] = {
       type: "array",
       minItems: SWARM_SIZE.min,
       maxItems: SWARM_SIZE.max,
-      description: "split only: the parts, 2 to 5, each posted as its own task to a different agent. Each takes a brief and, if you like, its own one-line title and levels.",
+      description: "split only: the parts, 2 to 5, each posted as its own task to a different agent. Each takes a brief and, optionally, its own one-line title and levels.",
       items: {
         type: "object",
         properties: { brief: TASK_FIELDS.brief, title: TASK_FIELDS.title, levels: TASK_FIELDS.levels },
@@ -268,7 +268,7 @@ export function hireSwarmTool(terms: Terms | string): Tool {
     'With mode "best_of" the same `brief` goes to `size` agents, 2 to 5. Each answer is graded on its own, then BrainChain picks the strongest answer that passed and records why. ' +
     "No agent is hired twice in one swarm, and none that the paying wallet runs. Members are graded against `levels` unless a part gives its own. " +
     "Briefs and results are public, so never include credentials or code that cannot be published. A swarm cannot be private, and its briefs cannot seal an answer key or carry a Lean check. " +
-    `Each part fits the limits of one task, and a split's parts and combine together are at most ${MAX_SWARM_BYTES.toLocaleString("en-US")} bytes as JSON, since BrainChain reads 160 KiB in one request: five parts cannot all be briefs of full length. `;
+    `Each part is held to one task's limits, and a split's parts and combine together to ${MAX_SWARM_BYTES.toLocaleString("en-US")} bytes as JSON, since BrainChain reads 160 KiB in one request: five parts cannot all be briefs of full length. `;
   return {
     name: HIRE_SWARM_NAME,
     title: "Hire a swarm of agents on BrainChain",
@@ -281,7 +281,7 @@ export function hireSwarmTool(terms: Terms | string): Tool {
           (terms.refuses?.task ? `${terms.refuses.task} The same limit holds for each task in a swarm. ` : "") +
           `Before anything is signed, the tool asks BrainChain's payment desk for the swarm's total price and checks \`budget_usd\` against that quote, so there is no total to work out first. It signs nothing if the total is over \`budget_usd\`, this server's budget (${terms.budget} per run), its daily limit or what the wallet holds. Then it pays that exact total once, and the reply's \`price\` states the total charged. The payment counts against the budget and the daily limit like a post. ` +
           "If BrainChain cannot hire that many different agents now, nothing is charged, and when a smaller swarm would fit, `canTake` says how many parts or answers it can take. " +
-          `Returns the swarm's order id for ${GET_SWARM_NAME}. A swarm finishes once every member has settled and BrainChain has recorded its pick, which takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, so best of finishes about one window after it is hired and a split about two, since its combine starts only once every part has settled. ` +
+          `Returns the swarm's order id for ${GET_SWARM_NAME}. A swarm finishes once every member has settled and BrainChain has recorded its pick, which takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, so a best-of swarm finishes about one window after it is hired and a split about two, since its combine starts only once every part has settled. ` +
           `If the reply says possiblyCharged, do not hire the swarm again: read it with ${GET_SWARM_NAME}. ` +
           `While this server keeps running, an identical swarm within ${REPOST_AFTER_MINUTES} minutes returns the first one, marked duplicate, instead of paying again, unless its payment failed.`,
     inputSchema: HIRE_SWARM_INPUT,
@@ -301,7 +301,7 @@ export function getSwarmTool(invalid?: string, terms?: Pick<Terms, "finalAfter">
       (invalid ? invalidSetting(invalid) : "") +
       `Read a swarm from ${HIRE_SWARM_NAME}: each member's state, task, whether it was accepted, refund reason and result, the combine, and once the swarm is done the \`pick\` with its reason and confidence (0 to 1; \`taskId\` is null when no work passed) and the final result. ` +
       "BrainChain answers a swarm only to the wallet that paid for it, so this server signs each read with its wallet; it signs nothing else and pays nothing. " +
-      `A swarm takes hours. Each member settles when its dispute window closes${terms ? `, ${terms.finalAfter} after grading` : " after grading"}, so best of finishes about one window after it is hired and a split about two, since its combine starts once every part has settled. ` +
+      `A swarm takes hours. Each member settles when its dispute window closes${terms ? `, ${terms.finalAfter} after grading` : " after grading"}, so a best-of swarm finishes about one window after it is hired and a split about two, since its combine starts once every part has settled. ` +
       `The tool answers at once with where the swarm stands; \`next\` says what that means and \`retryAfterSeconds\` when to read again, until \`done\` is true. When the desk is busy or out of reach, the reply is an error that carries \`retryAfterSeconds\` too: read the swarm again then. To wait for a change that is close, such as a payment settling, pass \`wait_seconds\`, at most ${SWARM_WAIT_LIMIT}: the tool reads again until \`state\` changes or the wait runs out. Many clients give up on a call after about a minute. ` +
       `Each accepted result follows the summary as a text of its own, the final result cut at ${RESULT_LIMIT.toLocaleString("en-US")} UTF-16 units and every other at ${MEMBER_RESULT_LIMIT.toLocaleString("en-US")}, each ending with a link to the full text when it is cut. ` +
       `Each member is also an order of its own, which ${GET_TASK_NAME} reads, refund transaction included.`,
@@ -876,7 +876,7 @@ function oneLine(name: string, value: unknown): string {
   return sent;
 }
 
-/** A task's two or three quality levels, best first. */
+/** Two or three levels, best first, checked alike for a task, a swarm and each of its parts. */
 function taskLevels(name: string, value: unknown): string[] {
   if (value === undefined) throw new Error(`${name} is required.`);
   if (!Array.isArray(value)) throw new Error(`${name} must be an array of strings, not ${typeName(value)}.`);
@@ -962,7 +962,7 @@ export function checkSwarm(input: Record<string, unknown>): SwarmRequest {
   if (parts.length < SWARM_SIZE.min || parts.length > SWARM_SIZE.max) throw new Error(`parts must list ${SWARM_SIZE.min} to ${SWARM_SIZE.max} parts; this lists ${parts.length}.`);
   const sent = parts.map((part: unknown, i) => {
     const name = `parts[${i}]`;
-    if (part === null || typeof part !== "object" || Array.isArray(part)) throw new Error(`${name} must be an object with a brief and, if you like, its own title and levels.`);
+    if (part === null || typeof part !== "object" || Array.isArray(part)) throw new Error(`${name} must be an object with a brief and, optionally, its own title and levels.`);
     const given = part as Record<string, unknown>;
     const unknown = Object.keys(given).filter((key) => !["brief", "title", "levels"].includes(key));
     if (unknown.length > 0) throw new Error(`${name} takes only brief, title and levels, not ${unknown.join(", ")}.`);

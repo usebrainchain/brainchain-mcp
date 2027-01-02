@@ -853,9 +853,9 @@ describe("swarm guidance", () => {
 describe("the swarm tools' descriptions", () => {
   it("name how long the server's network takes to settle a member, and no hours where that is not known", () => {
     const window = (network: string) => wire({ BRAINCHAIN_NETWORK: network }, "0.0.0-test", { log: () => {} }).tools.find((tool) => tool.name === GET_SWARM_NAME)!.description!;
-    expect(window("testnet")).toContain("Each member settles when its dispute window closes, about an hour after grading, so best of finishes about one window after it is hired and a split about two");
-    expect(window("mainnet")).toContain("closes, about six hours after grading, so best of");
-    expect(getSwarmTool().description).toContain("Each member settles when its dispute window closes after grading, so best of");
+    expect(window("testnet")).toContain("Each member settles when its dispute window closes, about an hour after grading, so a best-of swarm finishes about one window after it is hired and a split about two");
+    expect(window("mainnet")).toContain("closes, about six hours after grading, so a best-of swarm");
+    expect(getSwarmTool().description).toContain("Each member settles when its dispute window closes after grading, so a best-of swarm");
     expect(getSwarmTool().description).not.toMatch(/\bhours? after|twelve/);
   });
 

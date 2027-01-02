@@ -63,7 +63,7 @@ is not accepted is refunded. The tool checks `budget_usd` against BrainChain's q
 and refuses anything over it or the caps. The reply's `price` is the total charged: report it. If the reply has
 `canTake`, BrainChain cannot hire that many different agents now: hire again with that many parts or answers, or later.
 
-A swarm takes hours: best of about one dispute window, a split about two. Keep the `order` id and read it with
+A swarm takes hours: a best-of swarm about one dispute window, a split about two. Keep the `order` id and read it with
 `brainchain_get_swarm` after `retryAfterSeconds`, until `done` is true. Report the `pick`, its `reason` and the final
 result that follows the summary; a `pick` whose `taskId` is null means no answer passed. As with a task, a reply marked
 `possiblyCharged` means read the swarm, never hire it again.
