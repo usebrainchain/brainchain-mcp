@@ -1,5 +1,7 @@
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, truncateSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
+
+import { jsonLines } from "./jsonl.js";
 
 /** Every kind of change the watcher records, by the source that makes it public. */
 export const KINDS = [
@@ -117,19 +119,6 @@ function tokenMatches(event: WatchEvent, wanted: string): boolean {
 export const matches = (event: WatchEvent, { kinds, tokens }: Pick<Query, "kinds" | "tokens">) =>
   (!kinds?.length || kinds.some((kind) => kindMatches(event.kind, kind))) && (!tokens?.length || tokens.some((token) => tokenMatches(event, token)));
 
-/** Reads a file of JSON lines, dropping a last line a crash cut short, which the next write would otherwise run into. */
-function lines(path: string): unknown[] {
-  if (!existsSync(path)) return [];
-  const text = readFileSync(path, "utf8");
-  const end = text.lastIndexOf("\n") + 1;
-  if (end < text.length) truncateSync(path, Buffer.byteLength(text.slice(0, end)));
-  return text
-    .slice(0, end)
-    .split("\n")
-    .filter((line) => line.trim())
-    .map((line) => JSON.parse(line) as unknown);
-}
-
 /**
  * The watcher's record: one JSON line per event in `events.jsonl`, appended and never rewritten, with an index in memory.
  * An event is written the moment it is found, and its context is read after and appended to `context.jsonl`. An event is
@@ -151,11 +140,13 @@ export class EventLog {
   constructor(dir: string) {
     this.path = join(dir, "events.jsonl");
     this.contextPath = join(dir, "context.jsonl");
-    for (const event of lines(this.path) as WatchEvent[]) {
+    // Read a line at a time: read whole, with every row parsed at once, these files took the hosted watcher past its
+    // memory at start, though the index they fill fits.
+    for (const event of jsonLines(this.path, { truncate: true }) as Generator<WatchEvent>) {
       this.index(event);
       if (!event.baseline) this.unsettled.add(event.id);
     }
-    for (const { id, context } of lines(this.contextPath) as { id: number; context: Record<string, unknown> }[]) {
+    for (const { id, context } of jsonLines(this.contextPath, { truncate: true }) as Generator<{ id: number; context: Record<string, unknown> }>) {
       const event = this.events[id - 1];
       if (!event) continue;
       event.context = context;
