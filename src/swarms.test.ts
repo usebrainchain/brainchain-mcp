@@ -784,7 +784,7 @@ describe("reading a swarm", () => {
     const routeless = (async () => json(404, { error: "Not found." })) as typeof fetch;
     const d = desk(routeless);
     const order = `0x${"cd".repeat(32)}`;
-    const none = `The desk at ${config.desk} does not take swarms, so it has no swarm with this id. Read the swarm on the network that hired it: check BRAINCHAIN_NETWORK and BRAINCHAIN_DESK_URL.`;
+    const none = `The desk at ${config.desk} does not take swarms. If the swarm was hired on another network or desk, point BRAINCHAIN_NETWORK or BRAINCHAIN_DESK_URL there.`;
     await expect(d.getSwarm(order)).rejects.toThrow(none);
     const result = await callTool(d, GET_SWARM_NAME, { order });
     expect(result.isError).toBe(true);

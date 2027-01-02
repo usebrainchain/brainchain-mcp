@@ -1293,7 +1293,7 @@ export function createDesk(options: DeskOptions): Desk & { spent(): bigint; trac
     if (response.status === 404) {
       if (paid.has(keyed("task", id))) throw new Error("This id is a task's order, not a swarm. Read it with brainchain_get_task.");
       // A desk that takes swarms answers an unknown one "No swarm with that id."
-      if (view?.error === NO_ROUTE) throw new Error(`The desk at ${config.desk} does not take swarms, so it has no swarm with this id. Read the swarm on the network that hired it: check BRAINCHAIN_NETWORK and BRAINCHAIN_DESK_URL.`);
+      if (view?.error === NO_ROUTE) throw new Error(`The desk at ${config.desk} does not take swarms. If the swarm was hired on another network or desk, point BRAINCHAIN_NETWORK or BRAINCHAIN_DESK_URL there.`);
       const at = paid.get(keyed("swarm", id))?.at;
       if (at === undefined) throw new Error("The desk has no swarm with this id. Check the id: it must be one that brainchain_hire_swarm returned.");
       if (Date.now() - at >= REPOST_AFTER_MINUTES * 60_000) {
