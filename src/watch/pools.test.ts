@@ -126,6 +126,20 @@ describe("the pool index", () => {
     expect(new PoolIndex(where).status()).toMatchObject({ ready: false, through: INDEX_FROM - 1, pools: 0 });
   });
 
+  it("opens a file several chunks long, with lines cut across the chunks, and finds every token's pools", () => {
+    const where = dir();
+    const token = (n: number) => getAddress(`0x${(n + 1).toString(16).padStart(16, "0")}${"ab".repeat(12)}`);
+    const pools: IndexedPool[] = Array.from({ length: 12_000 }, (_, n) => ({ version: 4, pool: id(n + 10), currency0: zeroAddress, currency1: token(n), fee: 34_267, tickSpacing: 685, hooks: HOOKS, block: INDEX_FROM + n }));
+    const text = pools.map((pool) => `${JSON.stringify(pool)}\n`).join("");
+    expect(text.length).toBeGreaterThan(3 << 20);
+    writeFileSync(join(where, POOLS_FILE), text);
+    writeFileSync(join(where, CHECKPOINT_FILE), JSON.stringify({ from: INDEX_FROM, through: INDEX_FROM + 20_000, bytes: text.length, pools: pools.length, updatedAt: "2027-01-02T00:00:00.000Z" }));
+    const index = new PoolIndex(where);
+    for (const n of [0, 1, 3_700, 3_701, 7_400, 11_999]) expect(index.poolsOf(token(n))).toEqual([pools[n]]);
+    expect(pools.every((pool, n) => index.poolsOf(token(n))[0]?.pool === pool.pool)).toBe(true);
+    index.close();
+  });
+
   it("takes the pools the chain poll finds, joins them to the fill when it reaches them, and never adds one twice", async () => {
     const where = dir();
     const index = new PoolIndex(where);
