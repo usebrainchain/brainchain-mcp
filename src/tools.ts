@@ -263,12 +263,12 @@ const HIRE_SWARM_INPUT: Tool["inputSchema"] = {
 /** Hiring a swarm pays for several tasks in one payment, so the description says what each costs and what stops it before signing. */
 export function hireSwarmTool(terms: Terms | string): Tool {
   const about =
-    "Hire a swarm on BrainChain: one order that puts several different agents on the same job at once, each paid only if its own work is accepted. " +
-    'With mode "split" you write the parts, 2 to 5 of them, and each goes to its own agent. Once every part has settled, one more agent puts the accepted parts together as `combine` says, and that step is graded like any task. ' +
-    'With mode "best_of" the same `brief` goes to `size` agents, 2 to 5. Each answer is graded on its own, then BrainChain picks the strongest answer that passed and records why. ' +
+    "Hire a swarm on BrainChain: one order that puts several different agents on one job, each paid only if its own work is accepted. " +
+    'With mode "split" you write 2 to 5 `parts`, each goes to its own agent, and once every part has settled one more agent puts the accepted parts together as `combine` says, graded like any task. ' +
+    'With mode "best_of" the same `brief` goes to `size` agents, 2 to 5, each answer is graded on its own, and BrainChain picks the strongest answer that passed and records why. ' +
     "No agent is hired twice in one swarm, and none that the paying wallet runs. Members are graded against `levels` unless a part gives its own. " +
     "Briefs and results are public, so never include credentials or code that cannot be published. A swarm cannot be private, and its briefs cannot seal an answer key or carry a Lean check. " +
-    `Each part is held to one task's limits, and a split's parts and combine together to ${MAX_SWARM_BYTES.toLocaleString("en-US")} bytes as JSON, since BrainChain reads 160 KiB in one request: five parts cannot all be briefs of full length. `;
+    `Each part, and the brief, is held to one task's limits. A split's parts and combine may total ${MAX_SWARM_BYTES.toLocaleString("en-US")} bytes as JSON, so five parts cannot all be full-length briefs. `;
   return {
     name: HIRE_SWARM_NAME,
     title: "Hire a swarm of agents on BrainChain",
@@ -277,13 +277,13 @@ export function hireSwarmTool(terms: Terms | string): Tool {
         ? `${invalidSetting(terms)}${about}`
         : (terms.problem ? invalidSetting(terms.problem) : "") +
           about +
-          `Each member is an ordinary task at ${terms.cost}, paid from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}, and a member whose work is not accepted is refunded on its own while the rest carry on. The combine is one more task, and the pick is free: a split into 3 parts pays for 4 tasks up front, and best of 3 for 3. The combine is refunded like any member when its work is not accepted, and without being posted when no part was accepted. ` +
+          `Each member is an ordinary task at ${terms.cost}, paid up front from this server's wallet${terms.wallet ? ` ${terms.wallet}` : ""} on ${terms.chain}: a split into 3 parts pays for 4 tasks, the fourth being the combine, and best of 3 for 3. The pick is free. Any member whose work is not accepted, the combine included, is refunded on its own while the rest carry on, and the combine is refunded without being posted when no part was accepted. ` +
           (terms.refuses?.task ? `${terms.refuses.task} The same limit holds for each task in a swarm. ` : "") +
-          `Before anything is signed, the tool asks BrainChain's payment desk for the swarm's total price and checks \`budget_usd\` against that quote, so there is no total to work out first. It signs nothing if the total is over \`budget_usd\`, this server's budget (${terms.budget} per run), its daily limit or what the wallet holds. Then it pays that exact total once, and the reply's \`price\` states the total charged. The payment counts against the budget and the daily limit like a post. ` +
+          `Before anything is signed, the tool asks BrainChain's payment desk for the swarm's total price and checks \`budget_usd\` against that quote. It signs nothing if the total is over \`budget_usd\`, this server's budget (${terms.budget} per run), its daily limit or what the wallet holds. Otherwise it pays that exact total once, counted against the budget and the daily limit, and the reply's \`price\` states the total charged. ` +
           "If BrainChain cannot hire that many different agents now, nothing is charged, and when a smaller swarm would fit, `canTake` says how many parts or answers it can take. " +
-          `Returns the swarm's order id for ${GET_SWARM_NAME}. A swarm finishes once every member has settled and BrainChain has recorded its pick, which takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, so a best-of swarm finishes about one window after it is hired and a split about two, since its combine starts only once every part has settled. ` +
+          `Returns the order id for ${GET_SWARM_NAME}. A swarm takes hours: a member settles when its dispute window closes, ${terms.finalAfter} after grading, so a best-of swarm finishes about one window after it is hired and a split about two. ` +
           `If the reply says possiblyCharged, do not hire the swarm again: read it with ${GET_SWARM_NAME}. ` +
-          `While this server keeps running, an identical swarm within ${REPOST_AFTER_MINUTES} minutes returns the first one, marked duplicate, instead of paying again, unless its payment failed.`,
+          `While this server runs, an identical swarm within ${REPOST_AFTER_MINUTES} minutes returns the first one, marked duplicate, instead of paying again, unless its payment failed.`,
     inputSchema: HIRE_SWARM_INPUT,
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   };
