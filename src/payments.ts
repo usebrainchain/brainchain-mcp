@@ -1612,7 +1612,10 @@ export function guidance(view: Record<string, unknown>, config: Pick<Config, "te
 const SWARM_POLL_MS = 10_000;
 /** The desk's answer to a path it does not serve, which a swarm read gets from a desk that has no swarm routes. */
 const NO_ROUTE = "Not found.";
-/** How many fetched results are kept, and their length in all: two swarms' worth, and about 8 MB of text. */
+/**
+ * How many fetched results are kept, and their length in all: two swarms' worth, and 8,000,000 UTF-16 units, which
+ * take 8 MB as Latin-1 text and up to 16 MB for text outside it.
+ */
 const RECORDS_KEPT = { count: 12, units: 8_000_000 } as const;
 
 /** Whether BrainChain accepted a member's work: null until it is graded. */
